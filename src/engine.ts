@@ -2172,6 +2172,8 @@ export class LcmContextEngine implements ContextEngine {
     sessionKey?: string;
     messages: AgentMessage[];
     tokenBudget?: number;
+    categoryId?: number;
+    includeCategories?: number[];
   }): Promise<AssembleResult> {
     if (this.shouldIgnoreSession({ sessionId: params.sessionId, sessionKey: params.sessionKey })) {
       return {
@@ -2193,7 +2195,21 @@ export class LcmContextEngine implements ContextEngine {
         };
       }
 
-      const contextItems = await this.summaryStore.getContextItems(conversation.conversationId);
+      let contextItems;
+      if (params.categoryId !== undefined) {
+        contextItems = await this.summaryStore.getContextItemsByCategory(
+          conversation.conversationId,
+          params.categoryId,
+        );
+      } else if (params.includeCategories && params.includeCategories.length > 0) {
+        contextItems = await this.summaryStore.getContextItemsByCategories(
+          conversation.conversationId,
+          params.includeCategories,
+        );
+      } else {
+        contextItems = await this.summaryStore.getContextItems(conversation.conversationId);
+      }
+
       if (contextItems.length === 0) {
         return {
           messages: params.messages,
@@ -2223,6 +2239,8 @@ export class LcmContextEngine implements ContextEngine {
         conversationId: conversation.conversationId,
         tokenBudget,
         freshTailCount: this.config.freshTailCount,
+        categoryId: params.categoryId,
+        includeCategories: params.includeCategories,
       });
 
       // If assembly produced no messages for a non-empty live session,

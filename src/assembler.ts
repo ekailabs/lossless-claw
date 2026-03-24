@@ -16,6 +16,10 @@ export interface AssembleContextInput {
   tokenBudget: number;
   /** Number of most recent raw turns to always include (default: 8) */
   freshTailCount?: number;
+  /** Filter context to a specific category (for category-specific DAGs) */
+  categoryId?: number;
+  /** Filter context to multiple categories (union of all) */
+  includeCategories?: number[];
 }
 
 export interface AssembleContextResult {
@@ -659,8 +663,19 @@ export class ContextAssembler {
     const { conversationId, tokenBudget } = input;
     const freshTailCount = input.freshTailCount ?? 8;
 
-    // Step 1: Get all context items ordered by ordinal
-    const contextItems = await this.summaryStore.getContextItems(conversationId);
+    let contextItems: ContextItemRecord[];
+
+    // Step 1: Get context items (optionally filtered by category)
+    if (input.categoryId !== undefined) {
+      contextItems = await this.summaryStore.getContextItemsByCategory(conversationId, input.categoryId);
+    } else if (input.includeCategories && input.includeCategories.length > 0) {
+      contextItems = await this.summaryStore.getContextItemsByCategories(
+        conversationId,
+        input.includeCategories,
+      );
+    } else {
+      contextItems = await this.summaryStore.getContextItems(conversationId);
+    }
 
     if (contextItems.length === 0) {
       return {

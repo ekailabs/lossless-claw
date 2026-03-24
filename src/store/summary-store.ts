@@ -573,6 +573,60 @@ export class SummaryStore {
     return rows.map(toContextItemRecord);
   }
 
+  async getContextItemsByCategory(
+    conversationId: number,
+    categoryId: number,
+  ): Promise<ContextItemRecord[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT ci.conversation_id, ci.ordinal, ci.item_type, ci.message_id, ci.summary_id, ci.created_at
+       FROM context_items ci
+       LEFT JOIN summaries s ON s.summary_id = ci.summary_id
+       LEFT JOIN message_tags mt ON mt.message_id = ci.message_id
+       WHERE ci.conversation_id = ?
+         AND (
+           ci.item_type = 'message' AND EXISTS (
+             SELECT 1 FROM message_tags mt2 
+             JOIN category_tags ct ON ct.tag_name = mt2.tag_name 
+             WHERE mt2.message_id = ci.message_id AND ct.category_id = ?
+           )
+           OR (ci.item_type = 'summary' AND s.category_id = ?)
+         )
+       ORDER BY ci.ordinal`,
+      )
+      .all(conversationId, categoryId, categoryId) as unknown as ContextItemRow[];
+    return rows.map(toContextItemRecord);
+  }
+
+  async getContextItemsByCategories(
+    conversationId: number,
+    categoryIds: number[],
+  ): Promise<ContextItemRecord[]> {
+    if (categoryIds.length === 0) {
+      return this.getContextItems(conversationId);
+    }
+    const placeholders = categoryIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT ci.conversation_id, ci.ordinal, ci.item_type, ci.message_id, ci.summary_id, ci.created_at
+       FROM context_items ci
+       LEFT JOIN summaries s ON s.summary_id = ci.summary_id
+       LEFT JOIN message_tags mt ON mt.message_id = ci.message_id
+       WHERE ci.conversation_id = ?
+         AND (
+           ci.item_type = 'message' AND EXISTS (
+             SELECT 1 FROM message_tags mt2 
+             JOIN category_tags ct ON ct.tag_name = mt2.tag_name 
+             WHERE mt2.message_id = ci.message_id AND ct.category_id IN (${placeholders})
+           )
+           OR (ci.item_type = 'summary' AND s.category_id IN (${placeholders}))
+         )
+       ORDER BY ci.ordinal`,
+      )
+      .all(conversationId, ...categoryIds, ...categoryIds) as unknown as ContextItemRow[];
+    return rows.map(toContextItemRecord);
+  }
+
   async getDistinctDepthsInContext(
     conversationId: number,
     options?: { maxOrdinalExclusive?: number },
