@@ -6,7 +6,7 @@ This document describes the categorization system added to LCM (Lossless Context
 
 LCM Categories allow you to organize messages into named groups (categories), each with its own independent summarization DAG. This enables:
 
-- **Focused context retrieval**: Get context for specific topics (e.g., "debugging", "api-calls")
+- **Focused context retrieval**: Get context for specific topics (e.g., "dsa", "hip-hop-production")
 - **Mind map organization**: Categories are groups of tags, forming a hierarchical structure
 - **Separate DAG per category**: Each category maintains its own summary tree
 - **Cross-category messages**: Messages can belong to multiple categories via tags
@@ -65,8 +65,26 @@ LCM Categories allow you to organize messages into named groups (categories), ea
 ### 1. Creating Categories
 
 ```typescript
-// Via tool
-lcm_create_category(name="debugging", description="Error handling", tags=["error", "exception", "stacktrace"])
+// Learning data structures & algorithms
+lcm_create_category(
+  name="dsa",
+  description="Data structures and algorithms",
+  tags=["array", "linked-list", "tree", "graph", "sorting", "dynamic-programming", "leetcode"]
+)
+
+// Music production - hip-hop
+lcm_create_category(
+  name="hip-hop-production",
+  description="Hip-hop music production",
+  tags=["beat-making", "sampling", "drums", "bass", "mixing", "fl-studio"]
+)
+
+// Cooking - baking specialty
+lcm_create_category(
+  name="baking",
+  description="Baking and pastry",
+  tags=["bread", "pastry", "cake", "temperature", "fermentation", "substitutions"]
+)
 ```
 
 Categories can be:
@@ -79,18 +97,13 @@ Tags can be added in two ways:
 
 **Manual tagging:**
 ```typescript
-lcm_tag_message(messageId=123, tagName="error", confidence=1.0)
+lcm_tag_message(messageId=123, tagName="binary-tree", confidence=1.0)
 ```
 
 **LLM auto-extraction:**
-The TagExtractor analyzes messages and extracts relevant tags:
-- What type of operation (debugging, refactoring, testing)
-- Technologies involved (git, docker, react)
-- Intent/outcome (bug-fix, feature-request)
+The TagExtractor analyzes messages and extracts relevant tags based on content.
 
 ### 3. Context Assembly with Categories
-
-When assembling context, you can filter by category:
 
 ```typescript
 // Single category
@@ -103,8 +116,6 @@ assemble({ sessionId, tokenBudget, includeCategories: [1, 2, 3] })
 assemble({ sessionId, tokenBudget })
 ```
 
-The assembler returns messages and summaries that match the category filter.
-
 ## Tools
 
 | Tool | Description |
@@ -115,53 +126,146 @@ The assembler returns messages and summaries that match the category filter.
 | `lcm_tag_message` | Manually tag a message |
 | `lcm_suggest_categories` | Get existing tags (requires AI integration for suggestions) |
 
-## Example Usage
+## Real-World Examples
 
-### Creating a Debugging Category
+### Example 1: Learning Programming
+
+```
+┌─────────────────────┐
+│   [Learning]        │
+└──────────┬──────────┘
+           │
+     ┌─────┼─────┬──────────────┐
+     │     │     │              │
+┌────▼┐ ┌──▼──┐ ┌─▼────┐   ┌───▼────┐
+│ DSA │ │Algo │ │Projects│   │ System │
+└─────┘ └─────┘ └───────┘   │ Design │
+     │     │     │           └─────────┘
+  {array, {sort, {todo-app,│  {api,
+   linked  binary  api}     scale,
+   -list,  search}          redis}
+   tree,
+   graph}
+```
 
 ```typescript
-// Create category
-lcm_create_category(
-  name="debugging",
-  description="Debugging and error handling",
-  tags=["error", "exception", "stacktrace", "trace"]
-)
+// Creating learning categories
+lcm_create_category(name="dsa", tags=["array", "linked-list", "tree", "graph", "hash-table"])
+lcm_create_category(name="algorithms", tags=["sorting", "searching", "dynamic-programming", "greedy"])
+lcm_create_category(name="projects", tags=["todo-app", "api", "database", "testing"])
+lcm_create_category(name="system-design", tags=["api", "scale", "cache", "database", "queue"])
 
-// Tag a message manually
-lcm_tag_message(messageId=42, tagName="error")
-
-// Get debugging context
-lcm_category_context(categoryId=1, tokenBudget=50000)
+// Get DSA context only
+lcm_category_context(categoryId=1, tokenBudget=30000)
 ```
 
-### Mind Map Structure
+### Example 2: Music Production
 
 ```
-                    [ROOT]
-                       │
-     ┌─────────────────┼─────────────────┐
-     │                 │                 │
- [Debugging]      [API Calls]      [File Changes]
-     │                 │                 │
-  {error,          {request,        {file-edit,
-   stacktrace,      response,         rename,
-   exception}       rate_limit}       move}
+┌─────────────────────┐
+│   [Music]           │
+└──────────┬──────────┘
+           │
+     ┌─────┼─────┬──────────────┐
+     │     │     │              │
+┌────▼┐ ┌──▼──┐ ┌─▼────┐   ┌───▼────┐
+│HipHop│ │Rock │ │Mixing│   │ Song   │
+└─────┘ └─────┘ └───────┘   │Writing │
+     │     │     │           └─────────┘
+  {beat, {guitar,{eq,
+   drum   bass,  compression,
+   sample vocal}  reverb}
+   melody}
 ```
 
-Each node represents a category with its own independent DAG for summarization.
+```typescript
+lcm_create_category(name="hip-hop-beats", tags=["beat-making", "sampling", "drums", "bass", "melody", "fl-studio"])
+lcm_create_category(name="rock-production", tags=["guitar", "bass", "drums", "amps", "pro-tools"])
+lcm_create_category(name="mixing", tags=["eq", "compression", "reverb", "mixing", "mastering"])
+lcm_create_category(name="songwriting", tags=["lyrics", "melody", "chords", "hook", "arrangement"])
+
+lcm_category_context(categoryId=2, tokenBudget=50000)  // Get only mixing context
+```
+
+### Example 3: Cooking
+
+```
+┌─────────────────────┐
+│   [Cooking]         │
+└──────────┬──────────┘
+           │
+     ┌─────┼─────┬──────────────┐
+     │     │     │              │
+┌────▼┐ ┌──▼──┐ ┌─▼────┐   ┌───▼────┐
+│Baking│ │Everyday│ │Cuisine│   │ Kitchen│
+└─────┘ └─────┘ └───────┘   │ Tips   │
+     │     │     │           └─────────┘
+  {bread,{stir- {asian,  {knife
+   cake   fry,   italian,  skills,
+   pastry pasta} french}   timing,
+              }    temp
+              }    control}
+```
+
+```typescript
+lcm_create_category(name="baking", tags=["bread", "pastry", "cake", "cookies", "temperature", "fermentation"])
+lcm_create_category(name="everyday-cooking", tags=["stir-fry", "pasta", "rice", "quick-meals", "one-pot"])
+lcm_create_category(name="cuisine-specific", tags=["italian", "french", "asian", "mexican", "indian"])
+lcm_create_category(name="kitchen-tips", tags=["knife-skills", "temperature", "timing", "substitutions"])
+```
+
+### Example 4: Multi-Topic Research
+
+A single conversation might span completely unrelated topics:
+
+```
+┌─────────────────────┐
+│   [Research]        │
+└──────────┬──────────┘
+           │
+     ┌─────┼─────┬──────────────┐
+     │     │     │              │
+┌────▼┐ ┌──▼──┐ ┌─▼────┐   ┌───▼────┐
+│Books│ │Music│ │Cooking│   │Health  │
+└─────┘ └─────┘ └───────┘   └────────┘
+  {fic- {hip- {italian, {sleep,
+   tion,  hop,   baking,   nutrition,
+   non-  beat    recipe,   exercise}
+   fic,   making} saving}
+```
+
+Each category gets its own independent summarization:
+
+```typescript
+// Get only book recommendations context
+lcm_category_context(categoryId=1, tokenBudget=20000)
+
+// Get cooking + music context (union)
+lcm_category_context(includeCategories=[3, 2], tokenBudget=30000)
+```
+
+## Cross-Category Messages
+
+A message can belong to multiple categories if it has multiple matching tags:
+
+```
+Message: "I used a binary search tree to optimize the database query"
+
+Tags: ["binary-tree", "database", "optimization"]
+
+Categories: ["dsa", "system-design", "performance"]
+```
+
+The context assembly includes the message in all matching category contexts.
 
 ## Implementation Notes
 
 ### Tag Extraction
 
 Tags are extracted via LLM with the following characteristics:
-- Lowercase with hyphens (e.g., "error-handling")
+- Lowercase with hyphens (e.g., "dynamic-programming")
 - Max 10 tags per message
 - Confidence score (0-1)
-
-### Cross-Category Messages
-
-A message can belong to multiple categories if it has multiple matching tags. The context assembly includes the message in all matching category contexts.
 
 ### Category-Scoped Summaries
 
