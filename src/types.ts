@@ -7,6 +7,41 @@
 
 import type { LcmConfig } from "./db/config.js";
 
+// ── Category and Tag Types ───────────────────────────────────────────────────
+
+export interface Category {
+  categoryId: number;
+  name: string;
+  description: string | null;
+  conversationId: number | null;
+  createdAt: Date;
+  deletedAt: Date | null;
+}
+
+export interface CategoryTag {
+  categoryId: number;
+  tagName: string;
+  weight: number;
+}
+
+export interface MessageTag {
+  messageId: number;
+  tagName: string;
+  confidence: number;
+  createdAt: Date;
+}
+
+export interface ExtractedTag {
+  tagName: string;
+  confidence: number;
+}
+
+export interface CategoryContextOptions {
+  categoryId?: number;
+  includeCategories?: number[];
+  tokenBudget: number;
+}
+
 /**
  * Minimal LLM completion interface needed by LCM for summarization.
  * Matches the signature of completeSimple from @mariozechner/pi-ai.

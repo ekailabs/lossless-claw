@@ -34,6 +34,15 @@ function ensureSummaryDepthColumn(db: DatabaseSync): void {
   }
 }
 
+function ensureSummaryCategoryColumn(db: DatabaseSync): void {
+  const summaryColumns = db.prepare(`PRAGMA table_info(summaries)`).all() as SummaryColumnInfo[];
+  const hasCategoryId = summaryColumns.some((col) => col.name === "category_id");
+  if (!hasCategoryId) {
+    db.exec(`ALTER TABLE summaries ADD COLUMN category_id INTEGER REFERENCES categories(category_id) ON DELETE SET NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS summaries_category_idx ON summaries (category_id)`);
+  }
+}
+
 function ensureSummaryMetadataColumns(db: DatabaseSync): void {
   const summaryColumns = db.prepare(`PRAGMA table_info(summaries)`).all() as SummaryColumnInfo[];
   const hasEarliestAt = summaryColumns.some((col) => col.name === "earliest_at");
@@ -480,6 +489,35 @@ export function runLcmMigrations(
     CREATE INDEX IF NOT EXISTS message_parts_type_idx ON message_parts (part_type);
     CREATE INDEX IF NOT EXISTS context_items_conv_idx ON context_items (conversation_id, ordinal);
     CREATE INDEX IF NOT EXISTS large_files_conv_idx ON large_files (conversation_id, created_at);
+
+    -- Categories and tags for mind-map style message organization
+    CREATE TABLE IF NOT EXISTS categories (
+      category_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT,
+      conversation_id INTEGER REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      deleted_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS category_tags (
+      category_id INTEGER NOT NULL REFERENCES categories(category_id) ON DELETE CASCADE,
+      tag_name TEXT NOT NULL,
+      weight REAL NOT NULL DEFAULT 1.0,
+      PRIMARY KEY (category_id, tag_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS message_tags (
+      message_id INTEGER NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
+      tag_name TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 1.0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (message_id, tag_name)
+    );
+
+    CREATE INDEX IF NOT EXISTS categories_conv_idx ON categories (conversation_id);
+    CREATE INDEX IF NOT EXISTS category_tags_name_idx ON category_tags (tag_name);
+    CREATE INDEX IF NOT EXISTS message_tags_name_idx ON message_tags (tag_name);
   `);
 
   // Forward-compatible conversations migration for existing DBs.
@@ -493,6 +531,7 @@ export function runLcmMigrations(
 
   ensureSummaryDepthColumn(db);
   ensureSummaryMetadataColumns(db);
+  ensureSummaryCategoryColumn(db);
   backfillSummaryDepths(db);
   backfillSummaryMetadata(db);
 
