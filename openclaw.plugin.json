@@ -17,6 +17,18 @@
       "label": "Database Path",
       "help": "Path to LCM SQLite database (default: ~/.openclaw/lcm.db)"
     },
+    "ignoreSessionPatterns": {
+      "label": "Ignored Sessions",
+      "help": "Glob patterns for session keys to exclude from LCM storage"
+    },
+    "statelessSessionPatterns": {
+      "label": "Stateless Sessions",
+      "help": "Glob patterns for session keys that can read from LCM but never write to it"
+    },
+    "skipStatelessSessions": {
+      "label": "Skip Stateless Sessions",
+      "help": "When enabled, matching stateless session keys skip LCM persistence and grant writes"
+    },
     "summaryModel": {
       "label": "Summary Model",
       "help": "Model override for LCM summarization (e.g., 'gpt-5.4' to reuse the session provider, or 'openai-resp/gpt-5.4' for a full cross-provider ref)"
@@ -24,6 +36,14 @@
     "summaryProvider": {
       "label": "Summary Provider",
       "help": "Provider override used only when summaryModel is a bare model name (e.g., 'openai-resp')"
+    },
+    "expansionModel": {
+      "label": "Expansion Model",
+      "help": "Model override for lcm_expand_query sub-agent (e.g., 'anthropic/claude-haiku-4-5')"
+    },
+    "expansionProvider": {
+      "label": "Expansion Provider",
+      "help": "Provider override for lcm_expand_query sub-agent (e.g., 'anthropic')"
     }
   },
   "configSchema": {
@@ -61,6 +81,21 @@
       "dbPath": {
         "type": "string"
       },
+      "ignoreSessionPatterns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "statelessSessionPatterns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "skipStatelessSessions": {
+        "type": "boolean"
+      },
       "largeFileThresholdTokens": {
         "type": "integer",
         "minimum": 1000
@@ -69,6 +104,12 @@
         "type": "string"
       },
       "summaryProvider": {
+        "type": "string"
+      },
+      "expansionModel": {
+        "type": "string"
+      },
+      "expansionProvider": {
         "type": "string"
       }
     }

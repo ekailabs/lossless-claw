@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { sanitizeFts5Query } from "./fts5-sanitize.js";
-import { buildLikeSearchPlan, createFallbackSnippet } from "./full-text-fallback.js";
+import { buildLikeSearchPlan, containsCjk, createFallbackSnippet } from "./full-text-fallback.js";
 
 export type SummaryKind = "leaf" | "condensed";
 export type ContextItemType = "message" | "summary";
@@ -18,6 +18,7 @@ export type CreateSummaryInput = {
   descendantCount?: number;
   descendantTokenCount?: number;
   sourceMessageTokenCount?: number;
+  model?: string;
 };
 
 export type SummaryRecord = {
@@ -33,6 +34,7 @@ export type SummaryRecord = {
   descendantCount: number;
   descendantTokenCount: number;
   sourceMessageTokenCount: number;
+  model: string;
   createdAt: Date;
 };
 
@@ -91,6 +93,25 @@ export type LargeFileRecord = {
   createdAt: Date;
 };
 
+export type UpsertConversationBootstrapStateInput = {
+  conversationId: number;
+  sessionFilePath: string;
+  lastSeenSize: number;
+  lastSeenMtimeMs: number;
+  lastProcessedOffset: number;
+  lastProcessedEntryHash?: string | null;
+};
+
+export type ConversationBootstrapStateRecord = {
+  conversationId: number;
+  sessionFilePath: string;
+  lastSeenSize: number;
+  lastSeenMtimeMs: number;
+  lastProcessedOffset: number;
+  lastProcessedEntryHash: string | null;
+  updatedAt: Date;
+};
+
 // ── DB row shapes (snake_case) ────────────────────────────────────────────────
 
 interface SummaryRow {
@@ -106,6 +127,7 @@ interface SummaryRow {
   descendant_count: number | null;
   descendant_token_count: number | null;
   source_message_token_count: number | null;
+  model: string | null;
   created_at: string;
 }
 
@@ -161,6 +183,16 @@ interface LargeFileRow {
   created_at: string;
 }
 
+interface ConversationBootstrapStateRow {
+  conversation_id: number;
+  session_file_path: string;
+  last_seen_size: number;
+  last_seen_mtime_ms: number;
+  last_processed_offset: number;
+  last_processed_entry_hash: string | null;
+  updated_at: string;
+}
+
 // ── Row mappers ───────────────────────────────────────────────────────────────
 
 function toSummaryRecord(row: SummaryRow): SummaryRecord {
@@ -198,6 +230,7 @@ function toSummaryRecord(row: SummaryRow): SummaryRecord {
       row.source_message_token_count >= 0
         ? Math.floor(row.source_message_token_count)
         : 0,
+    model: typeof row.model === "string" ? row.model : "unknown",
     createdAt: new Date(row.created_at),
   };
 }
@@ -234,6 +267,20 @@ function toLargeFileRecord(row: LargeFileRow): LargeFileRecord {
     storageUri: row.storage_uri,
     explorationSummary: row.exploration_summary,
     createdAt: new Date(row.created_at),
+  };
+}
+
+function toConversationBootstrapStateRecord(
+  row: ConversationBootstrapStateRow,
+): ConversationBootstrapStateRecord {
+  return {
+    conversationId: row.conversation_id,
+    sessionFilePath: row.session_file_path,
+    lastSeenSize: row.last_seen_size,
+    lastSeenMtimeMs: row.last_seen_mtime_ms,
+    lastProcessedOffset: row.last_processed_offset,
+    lastProcessedEntryHash: row.last_processed_entry_hash,
+    updatedAt: new Date(row.updated_at),
   };
 }
 
@@ -294,9 +341,10 @@ export class SummaryStore {
           latest_at,
           descendant_count,
           descendant_token_count,
-          source_message_token_count
+          source_message_token_count,
+          model
         )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.summaryId,
@@ -311,13 +359,14 @@ export class SummaryStore {
         descendantCount,
         descendantTokenCount,
         sourceMessageTokenCount,
+        input.model ?? "unknown",
       );
 
     const row = this.db
       .prepare(
         `SELECT summary_id, conversation_id, kind, depth, content, token_count, file_ids,
                 earliest_at, latest_at, descendant_count, created_at
-                , descendant_token_count, source_message_token_count
+                , descendant_token_count, source_message_token_count, model
        FROM summaries WHERE summary_id = ?`,
       )
       .get(input.summaryId) as unknown as SummaryRow;
@@ -345,7 +394,7 @@ export class SummaryStore {
       .prepare(
         `SELECT summary_id, conversation_id, kind, depth, content, token_count, file_ids,
                 earliest_at, latest_at, descendant_count, created_at
-                , descendant_token_count, source_message_token_count
+                , descendant_token_count, source_message_token_count, model
        FROM summaries WHERE summary_id = ?`,
       )
       .get(summaryId) as unknown as SummaryRow | undefined;
@@ -357,7 +406,7 @@ export class SummaryStore {
       .prepare(
         `SELECT summary_id, conversation_id, kind, depth, content, token_count, file_ids,
                 earliest_at, latest_at, descendant_count, created_at
-                , descendant_token_count, source_message_token_count
+                , descendant_token_count, source_message_token_count, model
        FROM summaries
        WHERE conversation_id = ?
        ORDER BY created_at`,
@@ -416,7 +465,7 @@ export class SummaryStore {
       .prepare(
         `SELECT s.summary_id, s.conversation_id, s.kind, s.depth, s.content, s.token_count,
                 s.file_ids, s.earliest_at, s.latest_at, s.descendant_count, s.created_at
-                , s.descendant_token_count, s.source_message_token_count
+                , s.descendant_token_count, s.source_message_token_count, s.model
        FROM summaries s
        JOIN summary_parents sp ON sp.summary_id = s.summary_id
        WHERE sp.parent_summary_id = ?
@@ -426,12 +475,15 @@ export class SummaryStore {
     return rows.map(toSummaryRecord);
   }
 
+  // NOTE: historical naming is confusing here.
+  // getSummaryParents(summaryId) returns the source summaries compacted into
+  // `summaryId`. Expansion should use this direction for replay.
   async getSummaryParents(summaryId: string): Promise<SummaryRecord[]> {
     const rows = this.db
       .prepare(
         `SELECT s.summary_id, s.conversation_id, s.kind, s.depth, s.content, s.token_count,
                 s.file_ids, s.earliest_at, s.latest_at, s.descendant_count, s.created_at
-                , s.descendant_token_count, s.source_message_token_count
+                , s.descendant_token_count, s.source_message_token_count, s.model
        FROM summaries s
        JOIN summary_parents sp ON sp.parent_summary_id = s.summary_id
        WHERE sp.summary_id = ?
@@ -471,6 +523,7 @@ export class SummaryStore {
            s.descendant_count,
            s.descendant_token_count,
            s.source_message_token_count,
+           s.model,
            s.created_at,
            subtree.depth_from_root,
            subtree.parent_summary_id,
@@ -751,6 +804,17 @@ export class SummaryStore {
     const limit = input.limit ?? 50;
 
     if (input.mode === "full_text") {
+      // FTS5 unicode61 can return incomplete matches for CJK text, so route
+      // those queries through the existing LIKE fallback path immediately.
+      if (containsCjk(input.query)) {
+        return this.searchLike(
+          input.query,
+          limit,
+          input.conversationId,
+          input.since,
+          input.before,
+        );
+      }
       if (this.fts5Available) {
         try {
           return this.searchFullText(
@@ -847,7 +911,7 @@ export class SummaryStore {
       .prepare(
         `SELECT summary_id, conversation_id, kind, depth, content, token_count, file_ids,
                 earliest_at, latest_at, descendant_count, descendant_token_count,
-                source_message_token_count, created_at
+                source_message_token_count, model, created_at
          FROM summaries
          ${whereClause}
          ORDER BY created_at DESC
@@ -872,7 +936,16 @@ export class SummaryStore {
     since?: Date,
     before?: Date,
   ): SummarySearchResult[] {
-    const re = new RegExp(pattern);
+    // Guard against ReDoS: reject patterns with nested quantifiers or excessive length
+    if (pattern.length > 500 || /(\+|\*|\?)\)(\+|\*|\?|\{\d)/.test(pattern)) {
+      return [];
+    }
+    let re: RegExp;
+    try {
+      re = new RegExp(pattern);
+    } catch {
+      return [];
+    }
 
     const where: string[] = [];
     const args: Array<string | number> = [];
@@ -893,18 +966,21 @@ export class SummaryStore {
       .prepare(
         `SELECT summary_id, conversation_id, kind, depth, content, token_count, file_ids,
                 earliest_at, latest_at, descendant_count, descendant_token_count,
-                source_message_token_count, created_at
+                source_message_token_count, model, created_at
          FROM summaries
          ${whereClause}
          ORDER BY created_at DESC`,
       )
       .all(...args) as unknown as SummaryRow[];
 
+    const MAX_ROW_SCAN = 10_000;
     const results: SummarySearchResult[] = [];
+    let scanned = 0;
     for (const row of rows) {
-      if (results.length >= limit) {
+      if (results.length >= limit || scanned >= MAX_ROW_SCAN) {
         break;
       }
+      scanned++;
       const match = re.exec(row.content);
       if (match) {
         results.push({
@@ -968,5 +1044,64 @@ export class SummaryStore {
       )
       .all(conversationId) as unknown as LargeFileRow[];
     return rows.map(toLargeFileRecord);
+  }
+
+  // ── Bootstrap state ──────────────────────────────────────────────────────
+
+  async getConversationBootstrapState(
+    conversationId: number,
+  ): Promise<ConversationBootstrapStateRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT conversation_id, session_file_path, last_seen_size, last_seen_mtime_ms,
+                last_processed_offset, last_processed_entry_hash, updated_at
+         FROM conversation_bootstrap_state
+         WHERE conversation_id = ?`,
+      )
+      .get(conversationId) as unknown as ConversationBootstrapStateRow | undefined;
+    return row ? toConversationBootstrapStateRecord(row) : null;
+  }
+
+  async upsertConversationBootstrapState(
+    input: UpsertConversationBootstrapStateInput,
+  ): Promise<ConversationBootstrapStateRecord> {
+    this.db
+      .prepare(
+        `INSERT INTO conversation_bootstrap_state (
+           conversation_id,
+           session_file_path,
+           last_seen_size,
+           last_seen_mtime_ms,
+           last_processed_offset,
+           last_processed_entry_hash
+         )
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (conversation_id) DO UPDATE SET
+           session_file_path = excluded.session_file_path,
+           last_seen_size = excluded.last_seen_size,
+           last_seen_mtime_ms = excluded.last_seen_mtime_ms,
+           last_processed_offset = excluded.last_processed_offset,
+           last_processed_entry_hash = excluded.last_processed_entry_hash,
+           updated_at = datetime('now')`,
+      )
+      .run(
+        input.conversationId,
+        input.sessionFilePath,
+        Math.max(0, Math.floor(input.lastSeenSize)),
+        Math.max(0, Math.floor(input.lastSeenMtimeMs)),
+        Math.max(0, Math.floor(input.lastProcessedOffset)),
+        input.lastProcessedEntryHash ?? null,
+      );
+
+    const row = this.db
+      .prepare(
+        `SELECT conversation_id, session_file_path, last_seen_size, last_seen_mtime_ms,
+                last_processed_offset, last_processed_entry_hash, updated_at
+         FROM conversation_bootstrap_state
+         WHERE conversation_id = ?`,
+      )
+      .get(input.conversationId) as unknown as ConversationBootstrapStateRow;
+
+    return toConversationBootstrapStateRecord(row);
   }
 }

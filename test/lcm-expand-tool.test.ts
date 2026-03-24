@@ -30,6 +30,9 @@ function makeDeps(overrides?: Partial<LcmDependencies>): LcmDependencies {
     config: {
       enabled: true,
       databasePath: ":memory:",
+      ignoreSessionPatterns: [],
+      statelessSessionPatterns: [],
+      skipStatelessSessions: true,
       contextThreshold: 0.75,
       freshTailCount: 8,
       leafMinFanout: 8,
@@ -41,10 +44,10 @@ function makeDeps(overrides?: Partial<LcmDependencies>): LcmDependencies {
       condensedTargetTokens: 900,
       maxExpandTokens: 120,
       largeFileTokenThreshold: 25_000,
+      summaryProvider: "",
+      summaryModel: "",
       largeFileSummaryProvider: "",
       largeFileSummaryModel: "",
-      summaryModel: "",
-      summaryProvider: "",
       autocompactDisabled: false,
       timezone: "UTC",
       pruneHeartbeatOk: false,
@@ -454,6 +457,7 @@ describe("createLcmExpandTool expansion limits", () => {
       issuerSessionId: "main",
       allowedConversationIds: [7],
       tokenCap: 120,
+      maxDepth: 10,
     });
 
     const tool = createLcmExpandTool({

@@ -142,6 +142,14 @@ function generateSummaryId(content: string): string {
 /** Maximum characters for the deterministic fallback truncation (512 tokens * 4 chars). */
 const FALLBACK_MAX_CHARS = 512 * 4;
 const DEFAULT_LEAF_CHUNK_TOKENS = 20_000;
+
+/**
+ * Pattern matching MEDIA:/... file path references that appear in message content
+ * when the original message contained only a media attachment (image, file, etc.)
+ * with no meaningful text.
+ */
+const MEDIA_PATH_RE = /^MEDIA:\/.+$/;
+
 const CONDENSED_MIN_INPUT_RATIO = 0.1;
 
 function dedupeOrderedIds(ids: Iterable<string>): string[] {
@@ -231,6 +239,7 @@ export class CompactionEngine {
     summarize: CompactionSummarizeFn;
     force?: boolean;
     hardTrigger?: boolean;
+    summaryModel?: string;
   }): Promise<CompactionResult> {
     return this.compactFullSweep(input);
   }
@@ -246,6 +255,7 @@ export class CompactionEngine {
     summarize: CompactionSummarizeFn;
     force?: boolean;
     previousSummaryContent?: string;
+    summaryModel?: string;
   }): Promise<CompactionResult> {
     const { conversationId, tokenBudget, summarize, force } = input;
 
@@ -281,7 +291,16 @@ export class CompactionEngine {
       leafChunk.items,
       summarize,
       previousSummaryContent,
+      input.summaryModel,
     );
+    if (!leafResult) {
+      return {
+        actionTaken: false,
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        condensed: false,
+      };
+    }
     const tokensAfterLeaf = await this.summaryStore.getContextTokenCount(conversationId);
 
     await this.persistCompactionEvents({
@@ -314,7 +333,11 @@ export class CompactionEngine {
           chunk.items,
           targetDepth,
           summarize,
+          input.summaryModel,
         );
+        if (!condenseResult) {
+          break;
+        }
         const passTokensAfter = await this.summaryStore.getContextTokenCount(conversationId);
         await this.persistCompactionEvents({
           conversationId,
@@ -359,6 +382,7 @@ export class CompactionEngine {
     summarize: CompactionSummarizeFn;
     force?: boolean;
     hardTrigger?: boolean;
+    summaryModel?: string;
   }): Promise<CompactionResult> {
     const { conversationId, tokenBudget, summarize, force, hardTrigger } = input;
 
@@ -405,7 +429,11 @@ export class CompactionEngine {
         leafChunk.items,
         summarize,
         previousSummaryContent,
+        input.summaryModel,
       );
+      if (!leafResult) {
+        break;
+      }
       const passTokensAfter = await this.summaryStore.getContextTokenCount(conversationId);
       await this.persistCompactionEvents({
         conversationId,
@@ -421,6 +449,10 @@ export class CompactionEngine {
       level = leafResult.level;
       previousSummaryContent = leafResult.content;
 
+      if (!force && passTokensAfter <= threshold) {
+        previousTokens = passTokensAfter;
+        break;
+      }
       if (passTokensAfter >= passTokensBefore || passTokensAfter >= previousTokens) {
         break;
       }
@@ -428,7 +460,7 @@ export class CompactionEngine {
     }
 
     // Phase 2: depth-aware condensed passes, always processing shallowest depth first.
-    while (true) {
+    while (force || previousTokens > threshold) {
       const candidate = await this.selectShallowestCondensationCandidate({
         conversationId,
         hardTrigger: hardTrigger === true,
@@ -443,7 +475,11 @@ export class CompactionEngine {
         candidate.chunk.items,
         candidate.targetDepth,
         summarize,
+        input.summaryModel,
       );
+      if (!condenseResult) {
+        break;
+      }
       const passTokensAfter = await this.summaryStore.getContextTokenCount(conversationId);
       await this.persistCompactionEvents({
         conversationId,
@@ -459,6 +495,10 @@ export class CompactionEngine {
       createdSummaryId = condenseResult.summaryId;
       level = condenseResult.level;
 
+      if (!force && passTokensAfter <= threshold) {
+        previousTokens = passTokensAfter;
+        break;
+      }
       if (passTokensAfter >= passTokensBefore || passTokensAfter >= previousTokens) {
         break;
       }
@@ -486,6 +526,7 @@ export class CompactionEngine {
     targetTokens?: number;
     currentTokens?: number;
     summarize: CompactionSummarizeFn;
+    summaryModel?: string;
   }): Promise<{ success: boolean; rounds: number; finalTokens: number }> {
     const { conversationId, tokenBudget, summarize } = input;
     const targetTokens =
@@ -517,6 +558,7 @@ export class CompactionEngine {
         tokenBudget,
         summarize,
         force: true,
+        summaryModel: input.summaryModel,
       });
 
       if (result.tokensAfter <= targetTokens) {
@@ -964,7 +1006,7 @@ export class CompactionEngine {
     sourceText: string;
     summarize: CompactionSummarizeFn;
     options?: CompactionSummarizeOptions;
-  }): Promise<{ content: string; level: CompactionLevel }> {
+  }): Promise<{ content: string; level: CompactionLevel } | null> {
     const sourceText = params.sourceText.trim();
     if (!sourceText) {
       return {
@@ -973,25 +1015,88 @@ export class CompactionEngine {
       };
     }
     const inputTokens = Math.max(1, estimateTokens(sourceText));
+    const buildDeterministicFallback = (): { content: string; level: CompactionLevel } => {
+      const truncated =
+        sourceText.length > FALLBACK_MAX_CHARS
+          ? sourceText.slice(0, FALLBACK_MAX_CHARS)
+          : sourceText;
+      return {
+        content: `${truncated}
+[Truncated from ${inputTokens} tokens]`,
+        level: "fallback",
+      };
+    };
 
-    let summaryText = await params.summarize(sourceText, false, params.options);
+    const runSummarizer = async (aggressiveMode: boolean): Promise<string | null> => {
+      const output = await params.summarize(sourceText, aggressiveMode, params.options);
+      const trimmed = output.trim();
+      return trimmed || null;
+    };
+
+    const initialSummary = await runSummarizer(false);
+    if (initialSummary === null) {
+      // Empty provider output should still compact deterministically so auth
+      // failures or empty responses do not stall compaction entirely.
+      return buildDeterministicFallback();
+    }
+    let summaryText = initialSummary;
     let level: CompactionLevel = "normal";
 
     if (estimateTokens(summaryText) >= inputTokens) {
-      summaryText = await params.summarize(sourceText, true, params.options);
+      const aggressiveSummary = await runSummarizer(true);
+      if (aggressiveSummary === null) {
+        return buildDeterministicFallback();
+      }
+      summaryText = aggressiveSummary;
       level = "aggressive";
 
       if (estimateTokens(summaryText) >= inputTokens) {
-        const truncated =
-          sourceText.length > FALLBACK_MAX_CHARS
-            ? sourceText.slice(0, FALLBACK_MAX_CHARS)
-            : sourceText;
-        summaryText = `${truncated}\n[Truncated from ${inputTokens} tokens]`;
-        level = "fallback";
+        return buildDeterministicFallback();
       }
     }
 
     return { content: summaryText, level };
+  }
+
+  // ── Private: Media Annotation ────────────────────────────────────────────
+
+  /**
+   * Annotate a message's content with media context when it has file/media
+   * attachments. This gives the summarizer enough context to produce a
+   * meaningful summary instead of trying to compress raw file paths.
+   *
+   * - Media-only messages (just a file path, no text): content is replaced
+   *   with "[Media attachment]" or "[Image attachment]" etc.
+   * - Media-mostly messages (any real text + attachment): content is annotated
+   *   with " [with media attachment]" suffix.
+   * - Text-only messages: returned unchanged.
+   */
+  private async annotateMediaContent(
+    messageId: number,
+    content: string,
+  ): Promise<string> {
+    const parts = await this.conversationStore.getMessageParts(messageId);
+    const hasMediaParts = parts.some(
+      (p) => p.partType === "file" || p.partType === "snapshot",
+    );
+    if (!hasMediaParts) {
+      return content;
+    }
+
+    // Strip MEDIA:/... paths to see how much actual text remains
+    const textWithoutPaths = content
+      .split("\n")
+      .filter((line) => !MEDIA_PATH_RE.test(line.trim()))
+      .join("\n")
+      .trim();
+
+    if (textWithoutPaths.length === 0) {
+      // Media-only: replace with descriptive annotation
+      return "[Media attachment]";
+    }
+
+    // Media-mostly: keep the text, add annotation
+    return `${textWithoutPaths} [with media attachment]`;
   }
 
   // ── Private: Leaf Pass ───────────────────────────────────────────────────
@@ -1004,7 +1109,8 @@ export class CompactionEngine {
     messageItems: ContextItemRecord[],
     summarize: CompactionSummarizeFn,
     previousSummaryContent?: string,
-  ): Promise<{ summaryId: string; level: CompactionLevel; content: string }> {
+    summaryModel?: string,
+  ): Promise<{ summaryId: string; level: CompactionLevel; content: string } | null> {
     // Fetch full message content for each context item
     const messageContents: { messageId: number; content: string; createdAt: Date; tokenCount: number }[] =
       [];
@@ -1014,9 +1120,13 @@ export class CompactionEngine {
       }
       const msg = await this.conversationStore.getMessageById(item.messageId);
       if (msg) {
+        const annotatedContent = await this.annotateMediaContent(
+          msg.messageId,
+          msg.content,
+        );
         messageContents.push({
           messageId: msg.messageId,
-          content: msg.content,
+          content: annotatedContent,
           createdAt: msg.createdAt,
           tokenCount: this.resolveMessageTokenCount(msg),
         });
@@ -1037,6 +1147,12 @@ export class CompactionEngine {
         isCondensed: false,
       },
     });
+    if (!summary) {
+      console.warn(
+        `[lcm] leaf summarizer returned empty content; conversationId=${conversationId}; chunkMessages=${messageContents.length}; skipping leaf chunk`,
+      );
+      return null;
+    }
 
     // Persist the leaf summary
     const summaryId = generateSummaryId(summary.content);
@@ -1064,6 +1180,7 @@ export class CompactionEngine {
         (sum, message) => sum + Math.max(0, Math.floor(message.tokenCount)),
         0,
       ),
+      model: summaryModel,
     });
 
     // Link to source messages
@@ -1095,7 +1212,8 @@ export class CompactionEngine {
     summaryItems: ContextItemRecord[],
     targetDepth: number,
     summarize: CompactionSummarizeFn,
-  ): Promise<PassResult> {
+    summaryModel?: string,
+  ): Promise<PassResult | null> {
     // Fetch full summary records
     const summaryRecords: SummaryRecord[] = [];
     for (const item of summaryItems) {
@@ -1136,6 +1254,12 @@ export class CompactionEngine {
         depth: targetDepth + 1,
       },
     });
+    if (!condensed) {
+      console.warn(
+        `[lcm] condensed summarizer returned empty content; conversationId=${conversationId}; depth=${targetDepth}; chunkSummaries=${summaryRecords.length}; skipping condensed chunk`,
+      );
+      return null;
+    }
 
     // Persist the condensed summary
     const summaryId = generateSummaryId(condensed.content);
@@ -1190,6 +1314,7 @@ export class CompactionEngine {
             : 0;
         return count + sourceTokens;
       }, 0),
+      model: summaryModel,
     });
 
     // Link to parent summaries

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
@@ -7,8 +7,15 @@ import { SessionManager } from "@mariozechner/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContextAssembler } from "../src/assembler.js";
 import type { LcmConfig } from "../src/db/config.js";
-import { closeLcmConnection } from "../src/db/connection.js";
+import { closeLcmConnection, createLcmDatabaseConnection } from "../src/db/connection.js";
 import { LcmContextEngine } from "../src/engine.js";
+import {
+  createDelegatedExpansionGrant,
+  getRuntimeExpansionAuthManager,
+  resetDelegatedExpansionGrantsForTests,
+  resolveDelegatedExpansionGrantId,
+} from "../src/expansion-auth.js";
+import { RetrievalEngine } from "../src/retrieval.js";
 import type { LcmDependencies } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -17,6 +24,9 @@ function createTestConfig(databasePath: string): LcmConfig {
   return {
     enabled: true,
     databasePath,
+    ignoreSessionPatterns: [],
+    statelessSessionPatterns: [],
+    skipStatelessSessions: true,
     contextThreshold: 0.75,
     freshTailCount: 8,
     leafMinFanout: 8,
@@ -28,10 +38,10 @@ function createTestConfig(databasePath: string): LcmConfig {
     condensedTargetTokens: 900,
     maxExpandTokens: 4000,
     largeFileTokenThreshold: 25_000,
+    summaryProvider: "",
+    summaryModel: "",
     largeFileSummaryProvider: "",
     largeFileSummaryModel: "",
-    summaryModel: "",
-    summaryProvider: "",
     autocompactDisabled: false,
     timezone: "UTC",
     pruneHeartbeatOk: false,
@@ -53,7 +63,10 @@ function parseAgentSessionKey(sessionKey: string): { agentId: string; suffix: st
   };
 }
 
-function createTestDeps(config: LcmConfig): LcmDependencies {
+function createTestDeps(
+  config: LcmConfig,
+  overrides?: Partial<LcmDependencies>,
+): LcmDependencies {
   return {
     config,
     complete: vi.fn(async () => ({
@@ -88,6 +101,7 @@ function createTestDeps(config: LcmConfig): LcmDependencies {
       error: vi.fn(),
       debug: vi.fn(),
     },
+    ...overrides,
   };
 }
 
@@ -95,12 +109,28 @@ function createEngine(): LcmContextEngine {
   const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-engine-"));
   tempDirs.push(tempDir);
   const config = createTestConfig(join(tempDir, "lcm.db"));
-  return new LcmContextEngine(createTestDeps(config));
+  const db = createLcmDatabaseConnection(config.databasePath);
+  return new LcmContextEngine(createTestDeps(config), db);
+}
+
+function createEngineWithDepsOverrides(overrides: Partial<LcmDependencies>): LcmContextEngine {
+  const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-engine-"));
+  tempDirs.push(tempDir);
+  const config = createTestConfig(join(tempDir, "lcm.db"));
+  const db = createLcmDatabaseConnection(config.databasePath);
+  return new LcmContextEngine(
+    {
+      ...createTestDeps(config),
+      ...overrides,
+    },
+    db,
+  );
 }
 
 function createEngineAtDatabasePath(databasePath: string): LcmContextEngine {
   const config = createTestConfig(databasePath);
-  return new LcmContextEngine(createTestDeps(config));
+  const db = createLcmDatabaseConnection(config.databasePath);
+  return new LcmContextEngine(createTestDeps(config), db);
 }
 
 function createSessionFilePath(name: string): string {
@@ -116,7 +146,22 @@ function createEngineWithConfig(overrides: Partial<LcmConfig>): LcmContextEngine
     ...createTestConfig(join(tempDir, "lcm.db")),
     ...overrides,
   };
-  return new LcmContextEngine(createTestDeps(config));
+  const db = createLcmDatabaseConnection(config.databasePath);
+  return new LcmContextEngine(createTestDeps(config), db);
+}
+
+function createEngineWithDeps(
+  configOverrides: Partial<LcmConfig>,
+  depOverrides?: Partial<LcmDependencies>,
+): LcmContextEngine {
+  const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-engine-"));
+  tempDirs.push(tempDir);
+  const config = {
+    ...createTestConfig(join(tempDir, "lcm.db")),
+    ...configOverrides,
+  };
+  const db = createLcmDatabaseConnection(config.databasePath);
+  return new LcmContextEngine(createTestDeps(config, depOverrides), db);
 }
 
 async function withTempHome<T>(run: (homeDir: string) => Promise<T>): Promise<T> {
@@ -142,6 +187,13 @@ function makeMessage(params: { role?: string; content: unknown }): AgentMessage 
     content: params.content,
     timestamp: Date.now(),
   } as AgentMessage;
+}
+
+function corruptSessionFilePreservingObservedStats(sessionFile: string): void {
+  const originalStats = statSync(sessionFile);
+  writeFileSync(sessionFile, "x".repeat(originalStats.size));
+  const restoredMtime = new Date(originalStats.mtimeMs);
+  utimesSync(sessionFile, restoredMtime, restoredMtime);
 }
 
 function estimateAssembledPayloadTokens(messages: AgentMessage[]): number {
@@ -184,6 +236,7 @@ async function ingestAndReadStoredContent(params: {
 
 afterEach(() => {
   closeLcmConnection();
+  resetDelegatedExpansionGrantsForTests();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -193,6 +246,559 @@ describe("LcmContextEngine metadata", () => {
   it("advertises ownsCompaction capability", () => {
     const engine = createEngine();
     expect(engine.info.ownsCompaction).toBe(true);
+  });
+
+  it("configures file-backed sqlite connections with WAL and busy_timeout", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-db-"));
+    tempDirs.push(tempDir);
+    const dbPath = join(tempDir, "pragmas.db");
+    const db = createLcmDatabaseConnection(dbPath);
+
+    const journal = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string };
+    const busy = db.prepare("PRAGMA busy_timeout").get() as { timeout?: number };
+
+    expect(journal.journal_mode).toBe("wal");
+    expect(busy.timeout).toBe(5000);
+  });
+});
+
+describe("LcmContextEngine ignored sessions", () => {
+  const ignoredSessionId = "runtime-ignored-session";
+  const ignoredSessionKey = "agent:main:cron:nightly:run:run-123";
+  const includedSessionId = "runtime-included-session";
+  const includedSessionKey = "agent:main:main";
+
+  it("skips bootstrap for ignored sessions while bootstrapping included sessions", async () => {
+    const sessionFile = createSessionFilePath("ignored-bootstrap");
+    const sm = SessionManager.open(sessionFile);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "bootstrap me" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "bootstrap reply" }],
+    } as AgentMessage);
+
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    const ignored = await engine.bootstrap({
+      sessionId: ignoredSessionId,
+      sessionKey: ignoredSessionKey,
+      sessionFile,
+    });
+    const included = await engine.bootstrap({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      sessionFile,
+    });
+
+    expect(ignored).toEqual({
+      bootstrapped: false,
+      importedMessages: 0,
+      reason: "session excluded by pattern",
+    });
+    expect(included.bootstrapped).toBe(true);
+    expect(included.importedMessages).toBe(2);
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(ignoredSessionId),
+    ).toBeNull();
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(includedSessionId),
+    ).not.toBeNull();
+  });
+
+  it("skips ingest for ignored sessions while storing included sessions", async () => {
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    const ignored = await engine.ingest({
+      sessionId: ignoredSessionId,
+      sessionKey: ignoredSessionKey,
+      message: makeMessage({ role: "user", content: "drop me" }),
+    });
+    const included = await engine.ingest({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      message: makeMessage({ role: "user", content: "keep me" }),
+    });
+
+    expect(ignored).toEqual({ ingested: false });
+    expect(included).toEqual({ ingested: true });
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(ignoredSessionId),
+    ).toBeNull();
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(includedSessionId),
+    ).not.toBeNull();
+  });
+
+  it("skips ingestBatch for ignored sessions while storing included sessions", async () => {
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    const ignored = await engine.ingestBatch({
+      sessionId: ignoredSessionId,
+      sessionKey: ignoredSessionKey,
+      messages: [
+        makeMessage({ role: "user", content: "drop batch user" }),
+        makeMessage({ role: "assistant", content: "drop batch assistant" }),
+      ],
+    });
+    const included = await engine.ingestBatch({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      messages: [
+        makeMessage({ role: "user", content: "keep batch user" }),
+        makeMessage({ role: "assistant", content: "keep batch assistant" }),
+      ],
+    });
+
+    expect(ignored).toEqual({ ingestedCount: 0 });
+    expect(included).toEqual({ ingestedCount: 2 });
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(ignoredSessionId),
+    ).toBeNull();
+
+    const includedConversation = await engine
+      .getConversationStore()
+      .getConversationBySessionId(includedSessionId);
+    expect(includedConversation).not.toBeNull();
+    expect(
+      await engine.getConversationStore().getMessageCount(includedConversation!.conversationId),
+    ).toBe(2);
+  });
+
+  it("skips afterTurn for ignored sessions while persisting included sessions", async () => {
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    await engine.afterTurn({
+      sessionId: ignoredSessionId,
+      sessionKey: ignoredSessionKey,
+      sessionFile: createSessionFilePath("ignored-after-turn"),
+      messages: [makeMessage({ role: "assistant", content: "ignored turn" })],
+      prePromptMessageCount: 0,
+    });
+    await engine.afterTurn({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      sessionFile: createSessionFilePath("included-after-turn"),
+      messages: [makeMessage({ role: "assistant", content: "included turn" })],
+      prePromptMessageCount: 0,
+      tokenBudget: 4096,
+    });
+
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(ignoredSessionId),
+    ).toBeNull();
+
+    const includedConversation = await engine
+      .getConversationStore()
+      .getConversationBySessionId(includedSessionId);
+    expect(includedConversation).not.toBeNull();
+
+    const stored = await engine.getConversationStore().getMessages(
+      includedConversation!.conversationId,
+    );
+    expect(stored.map((message) => message.content)).toEqual(["included turn"]);
+  });
+
+  it("passes through assemble for ignored sessions while assembling included sessions from LCM", async () => {
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    await engine.ingest({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      message: makeMessage({ role: "user", content: "persisted context" }),
+    });
+
+    const liveMessages = [makeMessage({ role: "user", content: "live ignored turn" })];
+    const ignored = await engine.assemble({
+      sessionId: ignoredSessionId,
+      sessionKey: ignoredSessionKey,
+      messages: liveMessages,
+      tokenBudget: 500,
+    });
+    const included = await engine.assemble({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      messages: [],
+      tokenBudget: 500,
+    });
+
+    expect(ignored).toEqual({
+      messages: liveMessages,
+      estimatedTokens: 0,
+    });
+    expect(included.messages).toHaveLength(1);
+    expect(included.messages[0]?.content).toBe("persisted context");
+  });
+
+  it("skips compact for ignored sessions while compact still evaluates included sessions", async () => {
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    const ignored = await engine.compact({
+      sessionId: ignoredSessionId,
+      sessionKey: ignoredSessionKey,
+      sessionFile: createSessionFilePath("ignored-compact"),
+      tokenBudget: 1000,
+    });
+
+    await engine.ingest({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      message: makeMessage({ role: "user", content: "compact me maybe" }),
+    });
+    const included = await engine.compact({
+      sessionId: includedSessionId,
+      sessionKey: includedSessionKey,
+      sessionFile: createSessionFilePath("included-compact"),
+      tokenBudget: 1000,
+    });
+
+    expect(ignored).toEqual({
+      ok: true,
+      compacted: false,
+      reason: "session excluded",
+    });
+    expect(included.ok).toBe(true);
+    expect(included.reason).not.toBe("session excluded");
+  });
+
+  it("skips prepareSubagentSpawn for ignored sessions while creating grants for included sessions", async () => {
+    const childSessionKey = "agent:main:subagent:worker-123";
+    const includedParentSessionKey = "agent:main:main";
+    const runtimeSessionId = "runtime-parent-session";
+    const engine = createEngineWithDeps(
+      { ignoreSessionPatterns: ["agent:*:cron:**"] },
+      {
+        resolveSessionIdFromSessionKey: vi.fn(async (sessionKey: string) =>
+          sessionKey === includedParentSessionKey ? runtimeSessionId : undefined,
+        ),
+      },
+    );
+
+    await engine.ingest({
+      sessionId: runtimeSessionId,
+      message: makeMessage({ role: "user", content: "parent context" }),
+    });
+
+    const ignored = await engine.prepareSubagentSpawn({
+      parentSessionKey: ignoredSessionId,
+      childSessionKey,
+    });
+    const included = await engine.prepareSubagentSpawn({
+      parentSessionKey: includedParentSessionKey,
+      childSessionKey,
+    });
+
+    expect(ignored).toBeUndefined();
+    expect(included).toBeDefined();
+    expect(resolveDelegatedExpansionGrantId(childSessionKey)).not.toBeNull();
+
+    included?.rollback();
+    expect(resolveDelegatedExpansionGrantId(childSessionKey)).toBeNull();
+  });
+
+  it("skips onSubagentEnded for ignored sessions while cleaning up included child grants", async () => {
+    const ignoredChildSessionKey = "agent:main:cron:child";
+    const includedChildSessionKey = "agent:main:subagent:child";
+    createDelegatedExpansionGrant({
+      delegatedSessionKey: ignoredChildSessionKey,
+      issuerSessionId: "issuer-1",
+      allowedConversationIds: [1],
+    });
+    createDelegatedExpansionGrant({
+      delegatedSessionKey: includedChildSessionKey,
+      issuerSessionId: "issuer-2",
+      allowedConversationIds: [2],
+    });
+
+    const engine = createEngineWithConfig({
+      ignoreSessionPatterns: ["agent:*:cron:**"],
+    });
+
+    await engine.onSubagentEnded({
+      childSessionKey: ignoredChildSessionKey,
+      reason: "deleted",
+    });
+    await engine.onSubagentEnded({
+      childSessionKey: includedChildSessionKey,
+      reason: "deleted",
+    });
+
+    expect(resolveDelegatedExpansionGrantId(ignoredChildSessionKey)).not.toBeNull();
+    expect(resolveDelegatedExpansionGrantId(includedChildSessionKey)).toBeNull();
+    expect(
+      getRuntimeExpansionAuthManager().getGrant(
+        resolveDelegatedExpansionGrantId(ignoredChildSessionKey)!,
+      ),
+    ).not.toBeNull();
+  });
+});
+
+describe("LcmContextEngine stateless sessions", () => {
+  const statelessSessionKey = "agent:main:subagent:worker-preview";
+  const statefulSessionKey = "agent:main:main";
+  const runtimeSessionId = "runtime-stateless-session";
+  const statefulRuntimeSessionId = "runtime-stateful-session";
+
+  it("matches stateless patterns on sessionKey and can be disabled globally", () => {
+    const enabledEngine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+    });
+    const disabledEngine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+      skipStatelessSessions: false,
+    });
+
+    expect(enabledEngine.isStatelessSession(statelessSessionKey)).toBe(true);
+    expect(enabledEngine.isStatelessSession(statefulSessionKey)).toBe(false);
+    expect(disabledEngine.isStatelessSession(statelessSessionKey)).toBe(false);
+  });
+
+  it("skips bootstrap persistence for stateless session keys", async () => {
+    const sessionFile = createSessionFilePath("stateless-bootstrap");
+    const sm = SessionManager.open(sessionFile);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "bootstrap me" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "bootstrap reply" }],
+    } as AgentMessage);
+
+    const engine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+    });
+
+    const stateless = await engine.bootstrap({
+      sessionId: runtimeSessionId,
+      sessionKey: statelessSessionKey,
+      sessionFile,
+    });
+
+    const stateful = await engine.bootstrap({
+      sessionId: statefulRuntimeSessionId,
+      sessionKey: statefulSessionKey,
+      sessionFile,
+    });
+
+    expect(stateless).toEqual({
+      bootstrapped: false,
+      importedMessages: 0,
+      reason: "stateless session",
+    });
+    expect(
+      await engine.getConversationStore().getConversationBySessionId(runtimeSessionId),
+    ).toBeNull();
+    expect(stateful.bootstrapped).toBe(true);
+    expect(stateful.importedMessages).toBe(2);
+  });
+
+  it("skips ingest and ingestBatch writes for stateless session keys", async () => {
+    const engine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+    });
+
+    const ingested = await engine.ingest({
+      sessionId: runtimeSessionId,
+      sessionKey: statelessSessionKey,
+      message: makeMessage({ role: "user", content: "drop me" }),
+    });
+    const batched = await engine.ingestBatch({
+      sessionId: runtimeSessionId,
+      sessionKey: statelessSessionKey,
+      messages: [
+        makeMessage({ role: "user", content: "drop batch user" }),
+        makeMessage({ role: "assistant", content: "drop batch assistant" }),
+      ],
+    });
+    const included = await engine.ingest({
+      sessionId: runtimeSessionId,
+      sessionKey: statefulSessionKey,
+      message: makeMessage({ role: "user", content: "keep me" }),
+    });
+
+    expect(ingested).toEqual({ ingested: false });
+    expect(batched).toEqual({ ingestedCount: 0 });
+    expect(included).toEqual({ ingested: true });
+
+    const conversation = await engine
+      .getConversationStore()
+      .getConversationBySessionId(runtimeSessionId);
+    expect(conversation).not.toBeNull();
+    expect(
+      await engine.getConversationStore().getMessageCount(conversation!.conversationId),
+    ).toBe(1);
+  });
+
+  it("allows assemble reads for stateless session keys", async () => {
+    const engine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+    });
+
+    await engine.ingest({
+      sessionId: runtimeSessionId,
+      sessionKey: statefulSessionKey,
+      message: makeMessage({ role: "user", content: "persisted context" }),
+    });
+
+    const assembled = await engine.assemble({
+      sessionId: runtimeSessionId,
+      sessionKey: statelessSessionKey,
+      messages: [],
+      tokenBudget: 500,
+    });
+
+    expect(assembled.messages).toHaveLength(1);
+    expect(assembled.messages[0]?.content).toBe("persisted context");
+  });
+
+  it("skips afterTurn and compact writes for stateless session keys", async () => {
+    const engine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+    });
+
+    await engine.afterTurn({
+      sessionId: runtimeSessionId,
+      sessionKey: statelessSessionKey,
+      sessionFile: createSessionFilePath("stateless-after-turn"),
+      messages: [makeMessage({ role: "assistant", content: "ignored turn" })],
+      prePromptMessageCount: 0,
+      tokenBudget: 1000,
+    });
+
+    await engine.ingest({
+      sessionId: runtimeSessionId,
+      sessionKey: statefulSessionKey,
+      message: makeMessage({ role: "user", content: "persisted context" }),
+    });
+
+    const compactResult = await engine.compact({
+      sessionId: runtimeSessionId,
+      sessionKey: statelessSessionKey,
+      sessionFile: createSessionFilePath("stateless-compact"),
+      tokenBudget: 1000,
+    });
+
+    expect(compactResult).toEqual({
+      ok: true,
+      compacted: false,
+      reason: "stateless session",
+    });
+
+    const conversation = await engine
+      .getConversationStore()
+      .getConversationBySessionId(runtimeSessionId);
+    expect(conversation).not.toBeNull();
+    expect(
+      await engine.getConversationStore().getMessageCount(conversation!.conversationId),
+    ).toBe(1);
+  });
+
+  it("skips delegated grant writes for stateless session keys", async () => {
+    const childSessionKey = "agent:main:subagent:child-456";
+    const engine = createEngineWithDeps(
+      { statelessSessionPatterns: ["agent:*:subagent:worker-*"] },
+      {
+        resolveSessionIdFromSessionKey: vi.fn(async (sessionKey: string) =>
+          sessionKey === statefulSessionKey ? runtimeSessionId : undefined,
+        ),
+      },
+    );
+
+    await engine.ingest({
+      sessionId: runtimeSessionId,
+      sessionKey: statefulSessionKey,
+      message: makeMessage({ role: "user", content: "parent context" }),
+    });
+
+    const skipped = await engine.prepareSubagentSpawn({
+      parentSessionKey: statelessSessionKey,
+      childSessionKey,
+    });
+    const included = await engine.prepareSubagentSpawn({
+      parentSessionKey: statefulSessionKey,
+      childSessionKey,
+    });
+
+    expect(skipped).toBeUndefined();
+    expect(resolveDelegatedExpansionGrantId(childSessionKey)).not.toBeNull();
+
+    included?.rollback();
+    expect(resolveDelegatedExpansionGrantId(childSessionKey)).toBeNull();
+  });
+
+  it("skips subagent cleanup for stateless child session keys", async () => {
+    const childSessionKey = statelessSessionKey;
+    createDelegatedExpansionGrant({
+      delegatedSessionKey: childSessionKey,
+      issuerSessionId: "issuer-1",
+      allowedConversationIds: [1],
+    });
+
+    const engine = createEngineWithConfig({
+      statelessSessionPatterns: ["agent:*:subagent:worker-*"],
+    });
+
+    await engine.onSubagentEnded({
+      childSessionKey,
+      reason: "deleted",
+    });
+
+    expect(resolveDelegatedExpansionGrantId(childSessionKey)).not.toBeNull();
+  });
+});
+
+describe("ConversationStore session reuse", () => {
+  it("reuses conversation across session resets when sessionKey matches", async () => {
+    const engine = createEngine();
+    (engine as unknown as { ensureMigrated(): void }).ensureMigrated();
+    const store = engine.getConversationStore();
+
+    const conv1 = await store.getOrCreateConversation("uuid-1", { sessionKey: "agent:main:main" });
+    const conv2 = await store.getOrCreateConversation("uuid-2", { sessionKey: "agent:main:main" });
+
+    expect(conv2.conversationId).toBe(conv1.conversationId);
+
+    const refreshed = await store.getConversation(conv1.conversationId);
+    expect(refreshed?.sessionId).toBe("uuid-2");
+  });
+});
+
+describe("LcmContextEngine delegated session continuity", () => {
+  it("prepares subagent spawn from an existing conversation found by sessionKey", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-engine-"));
+    tempDirs.push(tempDir);
+    const config = createTestConfig(join(tempDir, "lcm.db"));
+    const db = createLcmDatabaseConnection(config.databasePath);
+    const deps = createTestDeps(config);
+    deps.resolveSessionIdFromSessionKey = vi.fn(async () => "uuid-after-reset");
+    const engine = new LcmContextEngine(deps, db);
+
+    (engine as unknown as { ensureMigrated(): void }).ensureMigrated();
+    await engine
+      .getConversationStore()
+      .getOrCreateConversation("uuid-before-reset", { sessionKey: "agent:main:main" });
+
+    const prepared = await engine.prepareSubagentSpawn({
+      parentSessionKey: "agent:main:main",
+      childSessionKey: "agent:main:subagent:child",
+    });
+
+    expect(prepared).toBeDefined();
   });
 });
 
@@ -362,6 +968,277 @@ describe("LcmContextEngine.ingest content extraction", () => {
       expect(largeFiles).toHaveLength(0);
     });
   });
+
+  it("externalizes oversized tool-result payloads into large_files", async () => {
+    await withTempHome(async () => {
+      const engine = createEngineWithConfig({ largeFileTokenThreshold: 20 });
+      const sessionId = randomUUID();
+      const toolOutput = `${"tool output line\n".repeat(160)}done`;
+
+      await engine.ingest({
+        sessionId,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "call_externalized",
+              name: "exec",
+              input: { cmd: "pwd" },
+            },
+          ],
+        } as AgentMessage,
+      });
+
+      await engine.ingest({
+        sessionId,
+        message: {
+          role: "toolResult",
+          toolCallId: "call_externalized",
+          toolName: "exec",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_externalized",
+              name: "exec",
+              content: [{ type: "text", text: toolOutput }],
+            },
+          ],
+        } as AgentMessage,
+      });
+
+      const conversation = await engine
+        .getConversationStore()
+        .getConversationBySessionId(sessionId);
+      expect(conversation).not.toBeNull();
+
+      const storedMessages = await engine
+        .getConversationStore()
+        .getMessages(conversation!.conversationId);
+      expect(storedMessages).toHaveLength(2);
+      expect(storedMessages[1].content).toContain("[LCM Tool Output: file_");
+      expect(storedMessages[1].content).toContain("tool=exec");
+      expect(storedMessages[1].content).not.toContain(toolOutput.slice(0, 64));
+
+      const fileIdMatch = storedMessages[1].content.match(/file_[a-f0-9]{16}/);
+      expect(fileIdMatch).not.toBeNull();
+      const fileId = fileIdMatch![0];
+
+      const storedFile = await engine.getSummaryStore().getLargeFile(fileId);
+      expect(storedFile).not.toBeNull();
+      expect(storedFile!.fileName).toBe("exec.txt");
+      expect(storedFile!.mimeType).toBe("text/plain");
+      expect(readFileSync(storedFile!.storageUri, "utf8")).toBe(toolOutput);
+
+      const parts = await engine.getConversationStore().getMessageParts(storedMessages[1].messageId);
+      expect(parts).toHaveLength(1);
+      expect(parts[0].partType).toBe("tool");
+      const metadata = JSON.parse(parts[0].metadata ?? "{}") as Record<string, unknown>;
+      expect(metadata).toMatchObject({
+        externalizedFileId: fileId,
+        originalByteSize: Buffer.byteLength(toolOutput, "utf8"),
+        toolOutputExternalized: true,
+        externalizationReason: "large_tool_result",
+      });
+
+      const assembler = new ContextAssembler(engine.getConversationStore(), engine.getSummaryStore());
+      const assembled = await assembler.assemble({
+        conversationId: conversation!.conversationId,
+        tokenBudget: 10_000,
+      });
+      expect(assembled.messages).toHaveLength(2);
+      const assembledToolResult = assembled.messages[1] as {
+        role: string;
+        content?: Array<{ output?: unknown }>;
+      };
+      expect(assembledToolResult.role).toBe("toolResult");
+      expect(typeof assembledToolResult.content?.[0]?.output).toBe("string");
+      expect(String(assembledToolResult.content?.[0]?.output)).toContain(fileId);
+
+      const retrieval = new RetrievalEngine(
+        engine.getConversationStore(),
+        engine.getSummaryStore(),
+      );
+      const described = await retrieval.describe(fileId);
+      expect(described?.type).toBe("file");
+      expect(described?.file?.storageUri).toBe(storedFile!.storageUri);
+
+      const searchable = await engine.getConversationStore().searchMessages({
+        conversationId: conversation!.conversationId,
+        query: "exec",
+        mode: "full_text",
+      });
+      expect(searchable).toHaveLength(1);
+
+      const noisy = await engine.getConversationStore().searchMessages({
+        conversationId: conversation!.conversationId,
+        query: "lcm_describe",
+        mode: "full_text",
+      });
+      expect(noisy).toHaveLength(0);
+    });
+  });
+
+  it("externalizes oversized plain-text tool-result blocks from live exec-style messages", async () => {
+    await withTempHome(async () => {
+      const engine = createEngineWithConfig({ largeFileTokenThreshold: 20 });
+      const sessionId = randomUUID();
+      const toolOutput = `${"minified js chunk\n".repeat(160)}done`;
+
+      await engine.ingest({
+        sessionId,
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "call_live_exec",
+              name: "exec",
+              input: { cmd: "head -c 200000 viewer-runtime.js" },
+            },
+          ],
+        } as AgentMessage,
+      });
+
+      await engine.ingest({
+        sessionId,
+        message: {
+          role: "toolResult",
+          toolCallId: "call_live_exec",
+          toolName: "exec",
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: toolOutput,
+            },
+          ],
+        } as AgentMessage,
+      });
+
+      const conversation = await engine
+        .getConversationStore()
+        .getConversationBySessionId(sessionId);
+      expect(conversation).not.toBeNull();
+
+      const storedMessages = await engine
+        .getConversationStore()
+        .getMessages(conversation!.conversationId);
+      expect(storedMessages).toHaveLength(2);
+      expect(storedMessages[1].content).toContain("[LCM Tool Output: file_");
+      expect(storedMessages[1].content).toContain("tool=exec");
+      expect(storedMessages[1].content).not.toContain(toolOutput.slice(0, 64));
+
+      const fileIdMatch = storedMessages[1].content.match(/file_[a-f0-9]{16}/);
+      expect(fileIdMatch).not.toBeNull();
+      const fileId = fileIdMatch![0];
+
+      const storedFile = await engine.getSummaryStore().getLargeFile(fileId);
+      expect(storedFile).not.toBeNull();
+      expect(storedFile!.fileName).toBe("exec.txt");
+      expect(readFileSync(storedFile!.storageUri, "utf8")).toBe(toolOutput);
+
+      const parts = await engine.getConversationStore().getMessageParts(storedMessages[1].messageId);
+      expect(parts).toHaveLength(1);
+      expect(parts[0].partType).toBe("tool");
+      expect(parts[0].toolCallId).toBe("call_live_exec");
+      expect(parts[0].toolName).toBe("exec");
+      const metadata = JSON.parse(parts[0].metadata ?? "{}") as Record<string, unknown>;
+      expect(metadata).toMatchObject({
+        originalRole: "toolResult",
+        rawType: "tool_result",
+        externalizedFileId: fileId,
+        originalByteSize: Buffer.byteLength(toolOutput, "utf8"),
+        toolOutputExternalized: true,
+        externalizationReason: "large_tool_result",
+      });
+
+      const assembler = new ContextAssembler(engine.getConversationStore(), engine.getSummaryStore());
+      const assembled = await assembler.assemble({
+        conversationId: conversation!.conversationId,
+        tokenBudget: 10_000,
+      });
+      expect(assembled.messages).toHaveLength(2);
+      const assembledToolResult = assembled.messages[1] as {
+        role: string;
+        toolCallId?: string;
+        toolName?: string;
+        content?: Array<{ output?: unknown }>;
+      };
+      expect(assembledToolResult.role).toBe("toolResult");
+      expect(assembledToolResult.toolCallId).toBe("call_live_exec");
+      expect(assembledToolResult.toolName).toBe("exec");
+      expect(typeof assembledToolResult.content?.[0]?.output).toBe("string");
+      expect(String(assembledToolResult.content?.[0]?.output)).toContain(fileId);
+    });
+  });
+
+  it("serializes recycled session writes by stable sessionKey", async () => {
+    const engine = createEngine();
+    const sessionKey = "agent:main:main";
+
+    await engine.ingest({
+      sessionId: "runtime-seed",
+      sessionKey,
+      message: makeMessage({ role: "assistant", content: "seed" }),
+    });
+
+    const store = engine.getConversationStore();
+    const originalCreateMessage = store.createMessage.bind(store);
+    let releaseFirstCreate: () => void = () => {};
+    let unblockFirstCreate!: () => void;
+    const firstCreateBlocked = new Promise<void>((resolve) => {
+      unblockFirstCreate = resolve;
+    });
+    let heldFirstCreate = false;
+
+    const createMessageSpy = vi
+      .spyOn(store, "createMessage")
+      .mockImplementation(async (input) => {
+        if (!heldFirstCreate) {
+          heldFirstCreate = true;
+          unblockFirstCreate();
+          await new Promise<void>((resolve) => {
+            releaseFirstCreate = resolve;
+          });
+        }
+        return originalCreateMessage(input);
+      });
+
+    const firstIngest = engine.ingest({
+      sessionId: "runtime-a",
+      sessionKey,
+      message: makeMessage({ role: "assistant", content: "first recycled reply" }),
+    });
+    await firstCreateBlocked;
+
+    const secondIngest = engine.ingest({
+      sessionId: "runtime-b",
+      sessionKey,
+      message: makeMessage({ role: "assistant", content: "second recycled reply" }),
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(createMessageSpy).toHaveBeenCalledTimes(1);
+
+    releaseFirstCreate();
+
+    await expect(Promise.all([firstIngest, secondIngest])).resolves.toEqual([
+      { ingested: true },
+      { ingested: true },
+    ]);
+
+    const conversation = await store.getConversationBySessionKey(sessionKey);
+    expect(conversation).not.toBeNull();
+    expect(conversation!.sessionId).toBe("runtime-b");
+
+    const stored = await store.getMessages(conversation!.conversationId);
+    expect(stored.map((message) => message.content)).toEqual([
+      "seed",
+      "first recycled reply",
+      "second recycled reply",
+    ]);
+  });
 });
 
 describe("LcmContextEngine connection lifecycle", () => {
@@ -442,6 +1319,17 @@ describe("LcmContextEngine.bootstrap", () => {
       .getContextItems(conversation!.conversationId);
     expect(contextItems).toHaveLength(4);
     expect(contextItems.every((item) => item.itemType === "message")).toBe(true);
+
+    const bootstrapState = await engine
+      .getSummaryStore()
+      .getConversationBootstrapState(conversation!.conversationId);
+    const sessionFileStats = statSync(sessionFile);
+    expect(bootstrapState).not.toBeNull();
+    expect(bootstrapState?.sessionFilePath).toBe(sessionFile);
+    expect(bootstrapState?.lastSeenSize).toBe(sessionFileStats.size);
+    expect(bootstrapState?.lastSeenMtimeMs).toBe(Math.trunc(sessionFileStats.mtimeMs));
+    expect(bootstrapState?.lastProcessedOffset).toBe(sessionFileStats.size);
+    expect(bootstrapState?.lastProcessedEntryHash).toMatch(/^[a-f0-9]{64}$/);
   });
 
   it("is idempotent and does not duplicate already bootstrapped sessions", async () => {
@@ -475,6 +1363,78 @@ describe("LcmContextEngine.bootstrap", () => {
     );
   });
 
+  it("skips reopening the transcript when checkpoint stats match", async () => {
+    const sessionFile = createSessionFilePath("unchanged-fast-path");
+    const sm = SessionManager.open(sessionFile);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "first" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "second" }],
+    } as AgentMessage);
+
+    const engine = createEngine();
+    const sessionId = "bootstrap-unchanged-fast-path";
+
+    const first = await engine.bootstrap({ sessionId, sessionFile });
+    expect(first.bootstrapped).toBe(true);
+    expect(first.importedMessages).toBe(2);
+
+    corruptSessionFilePreservingObservedStats(sessionFile);
+
+    const second = await engine.bootstrap({ sessionId, sessionFile });
+    expect(second.bootstrapped).toBe(false);
+    expect(second.importedMessages).toBe(0);
+    expect(second.reason).toBe("already bootstrapped");
+  });
+
+  it("preserves ordinary bootstrap behavior when no checkpoint exists", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-engine-"));
+    tempDirs.push(tempDir);
+    const dbPath = join(tempDir, "lcm.db");
+    const sessionFile = createSessionFilePath("missing-checkpoint");
+    const sm = SessionManager.open(sessionFile);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "first" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "second" }],
+    } as AgentMessage);
+
+    const engine = createEngineAtDatabasePath(dbPath);
+    const sessionId = "bootstrap-missing-checkpoint";
+
+    const first = await engine.bootstrap({ sessionId, sessionFile });
+    expect(first.bootstrapped).toBe(true);
+
+    const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
+    expect(conversation).not.toBeNull();
+
+    const rawDb = createLcmDatabaseConnection(dbPath);
+    try {
+      rawDb
+        .prepare(`DELETE FROM conversation_bootstrap_state WHERE conversation_id = ?`)
+        .run(conversation!.conversationId);
+      rawDb
+        .prepare(`UPDATE conversations SET bootstrapped_at = NULL WHERE conversation_id = ?`)
+        .run(conversation!.conversationId);
+    } finally {
+      closeLcmConnection(rawDb);
+    }
+
+    corruptSessionFilePreservingObservedStats(sessionFile);
+
+    await expect(engine.bootstrap({ sessionId, sessionFile })).resolves.toEqual({
+      bootstrapped: false,
+      importedMessages: 0,
+      reason: "conversation already has messages",
+    });
+  });
+
   it("reconciles missing tail messages when JSONL advanced past LCM", async () => {
     const sessionFile = createSessionFilePath("reconcile-tail");
     const sm = SessionManager.open(sessionFile);
@@ -494,6 +1454,13 @@ describe("LcmContextEngine.bootstrap", () => {
     expect(first.bootstrapped).toBe(true);
     expect(first.importedMessages).toBe(2);
 
+    const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
+    expect(conversation).not.toBeNull();
+    const firstBootstrapState = await engine
+      .getSummaryStore()
+      .getConversationBootstrapState(conversation!.conversationId);
+    expect(firstBootstrapState).not.toBeNull();
+
     sm.appendMessage({
       role: "user",
       content: [{ type: "text", text: "lost user turn" }],
@@ -508,8 +1475,6 @@ describe("LcmContextEngine.bootstrap", () => {
     expect(second.importedMessages).toBe(2);
     expect(second.reason).toBe("reconciled missing session messages");
 
-    const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
-    expect(conversation).not.toBeNull();
     const stored = await engine.getConversationStore().getMessages(conversation!.conversationId);
     expect(stored.map((message) => message.content)).toEqual([
       "seed user",
@@ -517,6 +1482,114 @@ describe("LcmContextEngine.bootstrap", () => {
       "lost user turn",
       "lost assistant turn",
     ]);
+
+    const bootstrapState = await engine
+      .getSummaryStore()
+      .getConversationBootstrapState(conversation!.conversationId);
+    const sessionFileStats = statSync(sessionFile);
+    expect(bootstrapState).not.toBeNull();
+    expect(bootstrapState?.lastSeenSize).toBe(sessionFileStats.size);
+    expect(bootstrapState?.lastSeenMtimeMs).toBe(Math.trunc(sessionFileStats.mtimeMs));
+    expect(bootstrapState?.lastProcessedOffset).toBe(sessionFileStats.size);
+    expect(bootstrapState?.lastProcessedEntryHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(bootstrapState?.lastSeenSize).toBeGreaterThan(firstBootstrapState!.lastSeenSize);
+    expect(bootstrapState?.lastProcessedEntryHash).not.toBe(firstBootstrapState!.lastProcessedEntryHash);
+  });
+
+  it("imports appended tail messages without replaying full reconciliation", async () => {
+    const sessionFile = createSessionFilePath("append-only-tail");
+    const sm = SessionManager.open(sessionFile);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "seed user" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "seed assistant" }],
+    } as AgentMessage);
+
+    const engine = createEngine();
+    const sessionId = "bootstrap-append-only-tail";
+
+    const first = await engine.bootstrap({ sessionId, sessionFile });
+    expect(first.bootstrapped).toBe(true);
+    expect(first.importedMessages).toBe(2);
+
+    const reconcileSpy = vi.spyOn(engine as any, "reconcileSessionTail");
+
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "tail user" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "tail assistant" }],
+    } as AgentMessage);
+
+    const second = await engine.bootstrap({ sessionId, sessionFile });
+    expect(second).toEqual({
+      bootstrapped: true,
+      importedMessages: 2,
+      reason: "reconciled missing session messages",
+    });
+    expect(reconcileSpy).not.toHaveBeenCalled();
+  });
+
+  it("falls back to full reconciliation when append-only checkpoint validation mismatches", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "lossless-claw-engine-"));
+    tempDirs.push(tempDir);
+    const dbPath = join(tempDir, "lcm.db");
+    const sessionFile = createSessionFilePath("append-only-mismatch");
+    const sm = SessionManager.open(sessionFile);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "seed user" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "seed assistant" }],
+    } as AgentMessage);
+
+    const engine = createEngineAtDatabasePath(dbPath);
+    const sessionId = "bootstrap-append-only-mismatch";
+
+    const first = await engine.bootstrap({ sessionId, sessionFile });
+    expect(first.bootstrapped).toBe(true);
+
+    const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
+    expect(conversation).not.toBeNull();
+
+    const rawDb = createLcmDatabaseConnection(dbPath);
+    try {
+      rawDb
+        .prepare(
+          `UPDATE conversation_bootstrap_state
+           SET last_processed_entry_hash = ?
+           WHERE conversation_id = ?`,
+        )
+        .run("mismatch", conversation!.conversationId);
+    } finally {
+      closeLcmConnection(rawDb);
+    }
+
+    const reconcileSpy = vi.spyOn(engine as any, "reconcileSessionTail");
+
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "tail user" }],
+    } as AgentMessage);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "tail assistant" }],
+    } as AgentMessage);
+
+    const second = await engine.bootstrap({ sessionId, sessionFile });
+    expect(second).toEqual({
+      bootstrapped: true,
+      importedMessages: 2,
+      reason: "reconciled missing session messages",
+    });
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
   });
 
   it("reconciles missing structured tool-call tail when prior empty tool content exists", async () => {
@@ -630,6 +1703,61 @@ describe("LcmContextEngine.bootstrap", () => {
     expect(result.bootstrapped).toBe(true);
     expect(bulkSpy).toHaveBeenCalledTimes(1);
     expect(singleSpy).not.toHaveBeenCalled();
+  });
+
+  it("streams JSONL replay and skips malformed lines while keeping later messages", async () => {
+    const sessionFile = createSessionFilePath("streaming-jsonl");
+    const lines: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      const role = index % 2 === 0 ? "user" : "assistant";
+      lines.push(
+        JSON.stringify({
+          message: {
+            role,
+            content: [{ type: "text", text: `${role}-${index}` }],
+          },
+        }),
+      );
+      if (index === 17) {
+        lines.push("{ malformed json line");
+      }
+    }
+    writeFileSync(sessionFile, `${lines.join("\n")}\n`, "utf8");
+
+    const engine = createEngine();
+    const sessionId = "bootstrap-streaming-jsonl";
+
+    const result = await engine.bootstrap({ sessionId, sessionFile });
+    expect(result.bootstrapped).toBe(true);
+    expect(result.importedMessages).toBe(40);
+
+    const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
+    expect(conversation).not.toBeNull();
+    const stored = await engine.getConversationStore().getMessages(conversation!.conversationId);
+    expect(stored).toHaveLength(40);
+    expect(stored[0]?.content).toBe("user-0");
+    expect(stored[39]?.content).toBe("assistant-39");
+  });
+
+  it("prepareSubagentSpawn resolves parent conversation by sessionKey before UUID backfill", async () => {
+    const sessionKey = "agent:main:main";
+    const engine = createEngineWithDepsOverrides({
+      resolveSessionIdFromSessionKey: async () => "runtime-fresh",
+    });
+
+    await engine.ingest({
+      sessionId: "runtime-stale",
+      sessionKey,
+      message: makeMessage({ role: "assistant", content: "parent context" }),
+    });
+
+    const preparation = await engine.prepareSubagentSpawn({
+      parentSessionKey: sessionKey,
+      childSessionKey: "agent:main:subagent:test-child",
+    });
+
+    expect(preparation).toBeDefined();
+    preparation?.rollback();
   });
 });
 
@@ -990,7 +2118,10 @@ describe("LcmContextEngine.assemble canonical path", () => {
     // Core recall section
     expect(promptAddition).toContain("## LCM Recall");
     expect(promptAddition).toContain("maps to details, not the details themselves");
-    expect(promptAddition).toContain("**Recall priority:** LCM tools first");
+    expect(promptAddition).toContain("Use LCM tools first for compacted conversation history");
+    expect(promptAddition).toContain("prefer any available memory/recall tool");
+    expect(promptAddition).not.toContain("qmd");
+    expect(promptAddition).not.toContain("memory_search as last resort");
     // Tool escalation
     expect(promptAddition).toContain("1. `lcm_grep`");
     expect(promptAddition).toContain("2. `lcm_describe`");
@@ -1178,6 +2309,52 @@ describe("LcmContextEngine fidelity and token budget", () => {
     expect(
       (assembledMessage.content as Array<{ content?: unknown }>)[0]?.content,
     ).toEqual([{ type: "text", text: "command output" }]);
+  });
+
+  it("does not leak OpenAI function tool payloads into stored message content fallbacks", async () => {
+    const engine = createEngine();
+    const sessionId = randomUUID();
+
+    await engine.ingest({
+      sessionId,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "function_call", call_id: "fc_only", name: "bash", arguments: '{"cmd":"pwd"}' },
+        ],
+      } as AgentMessage,
+    });
+
+    await engine.ingest({
+      sessionId,
+      message: {
+        role: "toolResult",
+        toolCallId: "fc_only",
+        toolName: "bash",
+        content: [{ type: "function_call_output", call_id: "fc_only", output: "/tmp" }],
+        isError: false,
+      } as AgentMessage,
+    });
+
+    const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
+    expect(conversation).not.toBeNull();
+
+    const storedMessages = await engine
+      .getConversationStore()
+      .getMessages(conversation!.conversationId);
+    expect(storedMessages).toHaveLength(2);
+    expect(storedMessages[0]?.content).toBe("");
+    expect(storedMessages[1]?.content).toBe("");
+
+    const assembled = await engine.assemble({
+      sessionId,
+      messages: [],
+      tokenBudget: 10_000,
+    });
+    const assistant = assembled.messages[0] as { content?: Array<{ type?: string }> };
+    const toolResult = assembled.messages[1] as { content?: Array<{ type?: string }> };
+    expect(assistant.content?.[0]?.type).toBe("function_call");
+    expect(toolResult.content?.[0]?.type).toBe("function_call_output");
   });
 
   it("preserves toolName through ingest-assemble round-trip for Gemini compatibility", async () => {
@@ -1576,6 +2753,7 @@ describe("LcmContextEngine fidelity and token budget", () => {
       ],
       prePromptMessageCount: 1,
       autoCompactionSummary: "[summary] compacted older history",
+      tokenBudget: 4096,
     });
 
     const conversation = await engine.getConversationStore().getConversationBySessionId(sessionId);
@@ -1615,7 +2793,7 @@ describe("LcmContextEngine fidelity and token budget", () => {
       tokenBudget: 4096,
     });
 
-    expect(evaluateLeafTriggerSpy).toHaveBeenCalledWith(sessionId);
+    expect(evaluateLeafTriggerSpy).toHaveBeenCalledWith(sessionId, undefined);
     expect(compactLeafAsyncSpy).not.toHaveBeenCalled();
     expect(compactSpy).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1626,10 +2804,10 @@ describe("LcmContextEngine fidelity and token budget", () => {
     );
   });
 
-  it("afterTurn accepts runtimeContext and forwards it as legacyParams", async () => {
+  it("afterTurn resolves tokenBudget from runtimeContext and forwards it as legacyParams", async () => {
     const engine = createEngine();
     const sessionId = "after-turn-runtime-context";
-    const runtimeContext = { provider: "anthropic", model: "claude-opus-4-5" };
+    const runtimeContext = { provider: "anthropic", model: "claude-opus-4-5", tokenBudget: 2048 };
 
     vi.spyOn(engine, "evaluateLeafTrigger").mockResolvedValue({
       shouldCompact: true,
@@ -1652,18 +2830,56 @@ describe("LcmContextEngine fidelity and token budget", () => {
       sessionFile: createSessionFilePath("after-turn-runtime-context"),
       messages: [makeMessage({ role: "assistant", content: "fresh turn content" })],
       prePromptMessageCount: 0,
-      tokenBudget: 4096,
       runtimeContext,
     });
 
     expect(compactLeafAsyncSpy).toHaveBeenCalled();
+    expect((compactLeafAsyncSpy.mock.calls[0]?.[0] as { tokenBudget?: unknown }).tokenBudget).toBe(2048);
     expect((compactLeafAsyncSpy.mock.calls[0]?.[0] as { legacyParams?: unknown }).legacyParams).toBe(
       runtimeContext,
     );
     expect(compactSpy).toHaveBeenCalled();
+    expect((compactSpy.mock.calls[0]?.[0] as { tokenBudget?: unknown }).tokenBudget).toBe(2048);
     expect((compactSpy.mock.calls[0]?.[0] as { legacyParams?: unknown }).legacyParams).toBe(
       runtimeContext,
     );
+  });
+
+  it("afterTurn falls back to the default token budget when no budget is provided", async () => {
+    const engine = createEngine();
+    const sessionId = "after-turn-default-token-budget";
+    const consoleWarnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    vi.spyOn(engine, "evaluateLeafTrigger").mockResolvedValue({
+      shouldCompact: false,
+      rawTokensOutsideTail: 0,
+      threshold: 20_000,
+    });
+    const compactSpy = vi.spyOn(engine, "compact").mockResolvedValue({
+      ok: true,
+      compacted: false,
+      reason: "below threshold",
+    });
+
+    await engine.afterTurn({
+      sessionId,
+      sessionFile: createSessionFilePath("after-turn-default-token-budget"),
+      messages: [makeMessage({ role: "assistant", content: "fresh turn content" })],
+      prePromptMessageCount: 0,
+    });
+
+    expect(compactSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId,
+        tokenBudget: 128_000,
+        compactionTarget: "threshold",
+      }),
+    );
+    expect(consoleWarnSpy).toHaveBeenCalledWith(
+      "[lcm] afterTurn: tokenBudget not provided; using default 128000",
+    );
+
+    consoleWarnSpy.mockRestore();
   });
 
   it("afterTurn falls back to legacyCompactionParams when runtimeContext is missing", async () => {
@@ -1740,6 +2956,38 @@ describe("LcmContextEngine fidelity and token budget", () => {
     expect((compactSpy.mock.calls[0]?.[0] as { legacyParams?: unknown }).legacyParams).toBe(
       runtimeContext,
     );
+  });
+
+  it("afterTurn skips compaction when ingest fails", async () => {
+    const engine = createEngine();
+    const sessionId = "after-turn-ingest-failure";
+
+    const ingestBatchSpy = vi
+      .spyOn(engine, "ingestBatch")
+      .mockRejectedValue(new Error("ingest exploded"));
+    const evaluateLeafTriggerSpy = vi.spyOn(engine, "evaluateLeafTrigger");
+    const compactLeafAsyncSpy = vi.spyOn(engine, "compactLeafAsync");
+    const compactSpy = vi.spyOn(engine, "compact");
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await engine.afterTurn({
+      sessionId,
+      sessionFile: createSessionFilePath("after-turn-ingest-failure"),
+      messages: [makeMessage({ role: "assistant", content: "fresh turn content" })],
+      prePromptMessageCount: 0,
+      tokenBudget: 4096,
+    });
+
+    expect(ingestBatchSpy).toHaveBeenCalled();
+    expect(evaluateLeafTriggerSpy).not.toHaveBeenCalled();
+    expect(compactLeafAsyncSpy).not.toHaveBeenCalled();
+    expect(compactSpy).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      "[lcm] afterTurn: ingest failed, skipping compaction:",
+      "ingest exploded",
+    );
+
+    consoleErrorSpy.mockRestore();
   });
 });
 

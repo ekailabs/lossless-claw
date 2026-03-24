@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { sanitizeFts5Query } from "./fts5-sanitize.js";
-import { buildLikeSearchPlan, createFallbackSnippet } from "./full-text-fallback.js";
+import { buildLikeSearchPlan, containsCjk, createFallbackSnippet } from "./full-text-fallback.js";
 
 export type ConversationId = number;
 export type MessageId = number;
@@ -67,12 +67,14 @@ export type MessagePartRecord = {
 
 export type CreateConversationInput = {
   sessionId: string;
+  sessionKey?: string;
   title?: string;
 };
 
 export type ConversationRecord = {
   conversationId: ConversationId;
   sessionId: string;
+  sessionKey: string | null;
   title: string | null;
   bootstrappedAt: Date | null;
   createdAt: Date;
@@ -102,6 +104,7 @@ export type MessageSearchResult = {
 interface ConversationRow {
   conversation_id: number;
   session_id: string;
+  session_key: string | null;
   title: string | null;
   bootstrapped_at: string | null;
   created_at: string;
@@ -155,6 +158,7 @@ function toConversationRecord(row: ConversationRow): ConversationRecord {
   return {
     conversationId: row.conversation_id,
     sessionId: row.session_id,
+    sessionKey: row.session_key ?? null,
     title: row.title,
     bootstrappedAt: row.bootstrapped_at ? new Date(row.bootstrapped_at) : null,
     createdAt: new Date(row.created_at),
@@ -201,6 +205,47 @@ function toMessagePartRecord(row: MessagePartRow): MessagePartRecord {
   };
 }
 
+function normalizeMessageContentForFullTextIndex(content: string): string | null {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const isExternalizedReference =
+    trimmed.startsWith("[LCM File:") || trimmed.startsWith("[LCM Tool Output:");
+  if (!isExternalizedReference) {
+    return content;
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return null;
+  }
+
+  const header = lines[0] ?? "";
+  const summaryLines: string[] = [];
+  let inSummary = false;
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (line === "Exploration Summary:") {
+      inSummary = true;
+      continue;
+    }
+    if (line.startsWith("Use lcm_describe")) {
+      continue;
+    }
+    if (inSummary) {
+      summaryLines.push(line);
+    }
+  }
+
+  const normalized = [header, ...summaryLines].filter((line) => line.length > 0).join("\n");
+  return normalized || null;
+}
+
 // ── ConversationStore ─────────────────────────────────────────────────────────
 
 export class ConversationStore {
@@ -231,12 +276,12 @@ export class ConversationStore {
 
   async createConversation(input: CreateConversationInput): Promise<ConversationRecord> {
     const result = this.db
-      .prepare(`INSERT INTO conversations (session_id, title) VALUES (?, ?)`)
-      .run(input.sessionId, input.title ?? null);
+      .prepare(`INSERT INTO conversations (session_id, session_key, title) VALUES (?, ?, ?)`)
+      .run(input.sessionId, input.sessionKey ?? null, input.title ?? null);
 
     const row = this.db
       .prepare(
-        `SELECT conversation_id, session_id, title, bootstrapped_at, created_at, updated_at
+        `SELECT conversation_id, session_id, session_key, title, bootstrapped_at, created_at, updated_at
        FROM conversations WHERE conversation_id = ?`,
       )
       .get(Number(result.lastInsertRowid)) as unknown as ConversationRow;
@@ -247,7 +292,7 @@ export class ConversationStore {
   async getConversation(conversationId: ConversationId): Promise<ConversationRecord | null> {
     const row = this.db
       .prepare(
-        `SELECT conversation_id, session_id, title, bootstrapped_at, created_at, updated_at
+        `SELECT conversation_id, session_id, session_key, title, bootstrapped_at, created_at, updated_at
        FROM conversations WHERE conversation_id = ?`,
       )
       .get(conversationId) as unknown as ConversationRow | undefined;
@@ -258,7 +303,7 @@ export class ConversationStore {
   async getConversationBySessionId(sessionId: string): Promise<ConversationRecord | null> {
     const row = this.db
       .prepare(
-        `SELECT conversation_id, session_id, title, bootstrapped_at, created_at, updated_at
+        `SELECT conversation_id, session_id, session_key, title, bootstrapped_at, created_at, updated_at
        FROM conversations
        WHERE session_id = ?
        ORDER BY created_at DESC
@@ -269,12 +314,74 @@ export class ConversationStore {
     return row ? toConversationRecord(row) : null;
   }
 
-  async getOrCreateConversation(sessionId: string, title?: string): Promise<ConversationRecord> {
+  async getConversationBySessionKey(sessionKey: string): Promise<ConversationRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT conversation_id, session_id, session_key, title, bootstrapped_at, created_at, updated_at
+       FROM conversations
+       WHERE session_key = ?
+       LIMIT 1`,
+      )
+      .get(sessionKey) as unknown as ConversationRow | undefined;
+
+    return row ? toConversationRecord(row) : null;
+  }
+
+  /** Resolve a conversation by stable session identity. */
+  async getConversationForSession(input: {
+    sessionId?: string;
+    sessionKey?: string;
+  }): Promise<ConversationRecord | null> {
+    const normalizedSessionKey = input.sessionKey?.trim();
+    if (normalizedSessionKey) {
+      const byKey = await this.getConversationBySessionKey(normalizedSessionKey);
+      if (byKey) {
+        return byKey;
+      }
+    }
+
+    const normalizedSessionId = input.sessionId?.trim();
+    if (!normalizedSessionId) {
+      return null;
+    }
+
+    return this.getConversationBySessionId(normalizedSessionId);
+  }
+
+  async getOrCreateConversation(
+    sessionId: string,
+    titleOrOpts?: string | { title?: string; sessionKey?: string },
+  ): Promise<ConversationRecord> {
+    const opts = typeof titleOrOpts === "string" ? { title: titleOrOpts } : titleOrOpts ?? {};
+    if (opts.sessionKey) {
+      const byKey = await this.getConversationBySessionKey(opts.sessionKey);
+      if (byKey) {
+        if (byKey.sessionId !== sessionId) {
+          this.db
+            .prepare(
+              `UPDATE conversations SET session_id = ?, updated_at = datetime('now') WHERE conversation_id = ?`,
+            )
+            .run(sessionId, byKey.conversationId);
+          byKey.sessionId = sessionId;
+        }
+        return byKey;
+      }
+    }
+
     const existing = await this.getConversationBySessionId(sessionId);
     if (existing) {
+      if (opts.sessionKey && !existing.sessionKey) {
+        this.db
+          .prepare(
+            `UPDATE conversations SET session_key = ?, updated_at = datetime('now') WHERE conversation_id = ?`,
+          )
+          .run(opts.sessionKey, existing.conversationId);
+        existing.sessionKey = opts.sessionKey;
+      }
       return existing;
     }
-    return this.createConversation({ sessionId, title });
+
+    return this.createConversation({ sessionId, title: opts.title, sessionKey: opts.sessionKey });
   }
 
   async markConversationBootstrapped(conversationId: ConversationId): Promise<void> {
@@ -556,6 +663,17 @@ export class ConversationStore {
     const limit = input.limit ?? 50;
 
     if (input.mode === "full_text") {
+      // FTS5 unicode61 can return incomplete matches for CJK text, so route
+      // those queries through the existing LIKE fallback path immediately.
+      if (containsCjk(input.query)) {
+        return this.searchLike(
+          input.query,
+          limit,
+          input.conversationId,
+          input.since,
+          input.before,
+        );
+      }
       if (this.fts5Available) {
         try {
           return this.searchFullText(
@@ -584,10 +702,14 @@ export class ConversationStore {
     if (!this.fts5Available) {
       return;
     }
+    const normalizedContent = normalizeMessageContentForFullTextIndex(content);
+    if (!normalizedContent) {
+      return;
+    }
     try {
       this.db
         .prepare(`INSERT INTO messages_fts(rowid, content) VALUES (?, ?)`)
-        .run(messageId, content);
+        .run(messageId, normalizedContent);
     } catch {
       // Full-text indexing is optional. Message persistence must still succeed.
     }
@@ -682,14 +804,24 @@ export class ConversationStore {
       )
       .all(...args) as unknown as MessageRow[];
 
-    return rows.map((row) => ({
-      messageId: row.message_id,
-      conversationId: row.conversation_id,
-      role: row.role,
-      snippet: createFallbackSnippet(row.content, plan.terms),
-      createdAt: new Date(row.created_at),
-      rank: 0,
-    }));
+    return rows
+      .map((row) => {
+        const normalizedContent = normalizeMessageContentForFullTextIndex(row.content) ?? row.content;
+        const haystack = normalizedContent.toLowerCase();
+        const matchesAllTerms = plan.terms.every((term) => haystack.includes(term));
+        if (!matchesAllTerms) {
+          return null;
+        }
+        return {
+          messageId: row.message_id,
+          conversationId: row.conversation_id,
+          role: row.role,
+          snippet: createFallbackSnippet(normalizedContent, plan.terms),
+          createdAt: new Date(row.created_at),
+          rank: 0,
+        };
+      })
+      .filter((row): row is MessageSearchResult => row !== null);
   }
 
   private searchRegex(
@@ -700,7 +832,16 @@ export class ConversationStore {
     before?: Date,
   ): MessageSearchResult[] {
     // SQLite has no native POSIX regex; fetch candidates and filter in JS
-    const re = new RegExp(pattern);
+    // Guard against ReDoS: reject patterns with nested quantifiers or excessive length
+    if (pattern.length > 500 || /(\+|\*|\?)\)(\+|\*|\?|\{\d)/.test(pattern)) {
+      return [];
+    }
+    let re: RegExp;
+    try {
+      re = new RegExp(pattern);
+    } catch {
+      return [];
+    }
 
     const where: string[] = [];
     const args: Array<string | number> = [];
@@ -726,11 +867,14 @@ export class ConversationStore {
       )
       .all(...args) as unknown as MessageRow[];
 
+    const MAX_ROW_SCAN = 10_000;
     const results: MessageSearchResult[] = [];
+    let scanned = 0;
     for (const row of rows) {
-      if (results.length >= limit) {
+      if (results.length >= limit || scanned >= MAX_ROW_SCAN) {
         break;
       }
+      scanned++;
       const match = re.exec(row.content);
       if (match) {
         results.push({

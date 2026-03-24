@@ -1,12 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createLcmSummarizeFromLegacyParams } from "../src/summarize.js";
+import { createLcmSummarizeFromLegacyParams, type LcmSummarizeFn } from "../src/summarize.js";
 import type { LcmDependencies } from "../src/types.js";
+
+async function createSummarizeFn(
+  params: Parameters<typeof createLcmSummarizeFromLegacyParams>[0],
+): Promise<LcmSummarizeFn | undefined> {
+  const result = await createLcmSummarizeFromLegacyParams(params);
+  return result?.fn;
+}
 
 function makeDeps(overrides?: Partial<LcmDependencies>): LcmDependencies {
   return {
     config: {
       enabled: true,
       databasePath: ":memory:",
+      ignoreSessionPatterns: [],
+      statelessSessionPatterns: [],
+      skipStatelessSessions: true,
       contextThreshold: 0.75,
       freshTailCount: 8,
       leafMinFanout: 8,
@@ -18,10 +28,10 @@ function makeDeps(overrides?: Partial<LcmDependencies>): LcmDependencies {
       condensedTargetTokens: 900,
       maxExpandTokens: 120,
       largeFileTokenThreshold: 25_000,
+      summaryProvider: "",
+      summaryModel: "",
       largeFileSummaryProvider: "",
       largeFileSummaryModel: "",
-      summaryModel: "",
-      summaryProvider: "",
       autocompactDisabled: false,
       timezone: "UTC",
       pruneHeartbeatOk: false,
@@ -99,9 +109,37 @@ describe("createLcmSummarizeFromLegacyParams", () => {
     expect(vi.mocked(deps.resolveModel)).toHaveBeenCalledWith("claude-opus-4-5", "anthropic");
   });
 
-  it("prefers plugin summaryModel over env and compaction model", async () => {
+  it("prefers env summaryModel over plugin config and compaction model", async () => {
     vi.stubEnv("LCM_SUMMARY_MODEL", "gpt-4o-mini");
     vi.stubEnv("LCM_SUMMARY_PROVIDER", "openai-resp");
+    const deps = makeDeps();
+
+    await createLcmSummarizeFromLegacyParams({
+      deps,
+      legacyParams: {
+        provider: "anthropic",
+        model: "claude-opus-4-5",
+        config: {
+          agents: {
+            defaults: {
+              compaction: {
+                model: "openai-resp/gpt-4.1-mini",
+              },
+            },
+          },
+          plugins: {
+            entries: {
+              "lossless-claw": { config: { summaryModel: "gpt-4.1", summaryProvider: "qiniu" } },
+            },
+          },
+        },
+      },
+    });
+
+    expect(vi.mocked(deps.resolveModel)).toHaveBeenCalledWith("gpt-4o-mini", "openai-resp");
+  });
+
+  it("prefers plugin summaryModel over compaction model when env vars are absent", async () => {
     const deps = makeDeps();
 
     await createLcmSummarizeFromLegacyParams({
@@ -255,7 +293,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
   it("builds distinct normal vs aggressive prompts", async () => {
     const deps = makeDeps();
 
-    const summarize = await createLcmSummarizeFromLegacyParams({
+    const summarize = await createSummarizeFn({
       deps,
       legacyParams: {
         provider: "anthropic",
@@ -289,7 +327,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
 
   it("uses condensed prompt mode for condensed summaries", async () => {
     const deps = makeDeps();
-    const summarize = await createLcmSummarizeFromLegacyParams({
+    const summarize = await createSummarizeFn({
       deps,
       legacyParams: {
         provider: "anthropic",
@@ -315,7 +353,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
       getApiKey: vi.fn(async () => "resolved-api-key"),
     });
 
-    const summarize = await createLcmSummarizeFromLegacyParams({
+    const summarize = await createSummarizeFn({
       deps,
       legacyParams: {
         provider: "anthropic",
@@ -334,7 +372,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
       getApiKey: vi.fn(() => "resolved-api-key"),
     });
 
-    const summarize = await createLcmSummarizeFromLegacyParams({
+    const summarize = await createSummarizeFn({
       deps,
       legacyParams: {
         provider: "anthropic",
@@ -350,6 +388,51 @@ describe("createLcmSummarizeFromLegacyParams", () => {
     });
   });
 
+  it("does not inherit runtime authProfileId when plugin summary provider/model are explicit", async () => {
+    const deps = makeDeps({
+      resolveModel: vi.fn(() => ({
+        provider: "kimi-coding",
+        model: "k2p5",
+      })),
+      getApiKey: vi.fn(async () => "resolved-api-key"),
+    });
+    const runtimeConfig = {
+      plugins: {
+        entries: {
+          "lossless-claw": {
+            config: {
+              summaryProvider: "kimi-coding",
+              summaryModel: "k2p5",
+            },
+          },
+        },
+      },
+    };
+
+    const summarize = await createSummarizeFn({
+      deps,
+      legacyParams: {
+        provider: "openai-codex",
+        model: "gpt-5.4",
+        authProfileId: "openai-codex:default",
+        config: runtimeConfig,
+      },
+    });
+
+    await summarize!("Summary input");
+
+    expect(vi.mocked(deps.resolveModel)).toHaveBeenCalledWith("k2p5", "kimi-coding");
+
+    const getApiKeyOptions = vi.mocked(deps.getApiKey).mock.calls[0]?.[2];
+    expect(getApiKeyOptions?.runtimeConfig).toBe(runtimeConfig);
+    expect(getApiKeyOptions?.profileId).toBeUndefined();
+
+    const completeArgs = vi.mocked(deps.complete).mock.calls[0]?.[0];
+    expect(completeArgs?.provider).toBe("kimi-coding");
+    expect(completeArgs?.model).toBe("k2p5");
+    expect(completeArgs?.authProfileId).toBeUndefined();
+  });
+
   it("falls back deterministically when model returns empty summary output after retry", async () => {
     const deps = makeDeps({
       complete: vi.fn(async () => ({
@@ -357,7 +440,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
       })),
     });
 
-    const summarize = await createLcmSummarizeFromLegacyParams({
+    const summarize = await createSummarizeFn({
       deps,
       legacyParams: {
         provider: "anthropic",
@@ -374,6 +457,79 @@ describe("createLcmSummarizeFromLegacyParams", () => {
 
     expect(summary.length).toBeGreaterThan(0);
     expect(summary).toContain("[LCM fallback summary; truncated for context management]");
+  });
+
+  it("falls back deterministically when the initial summarizer call times out", async () => {
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const deps = makeDeps({
+        complete: vi.fn(
+          () =>
+            new Promise(() => {
+              // Intentionally unresolved to exercise the timeout fallback path.
+            }),
+        ),
+      });
+
+      const summarizeResult = await createLcmSummarizeFromLegacyParams({
+        deps,
+        legacyParams: {
+          provider: "anthropic",
+          model: "claude-opus-4-5",
+        },
+      });
+      const summarize =
+        typeof summarizeResult === "function"
+          ? summarizeResult
+          : (summarizeResult as { fn?: (typeof summarizeResult extends { fn: infer T } ? T : never) })?.fn;
+
+      vi.useFakeTimers();
+      const summaryPromise = summarize!("A".repeat(12_000), false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const summary = await summaryPromise;
+
+      expect(vi.mocked(deps.complete)).toHaveBeenCalledTimes(1);
+      expect(summary).toContain("[LCM fallback summary; truncated for context management]");
+      expect(vi.getTimerCount()).toBe(0);
+
+      const diagnostics = [
+        ...consoleWarn.mock.calls.flatMap((call) => call.map((entry) => String(entry))),
+        ...consoleError.mock.calls.flatMap((call) => call.map((entry) => String(entry))),
+      ].join(" ");
+      expect(diagnostics).toContain("summarizer timed out");
+      expect(diagnostics).toContain("timeout=60000ms");
+      expect(diagnostics).toContain("source=fallback");
+    } finally {
+      consoleWarn.mockRestore();
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the summarizer timeout timer after a successful completion", async () => {
+    try {
+      const deps = makeDeps();
+      const summarizeResult = await createLcmSummarizeFromLegacyParams({
+        deps,
+        legacyParams: {
+          provider: "anthropic",
+          model: "claude-opus-4-5",
+        },
+      });
+      const summarize =
+        typeof summarizeResult === "function"
+          ? summarizeResult
+          : (summarizeResult as { fn?: (typeof summarizeResult extends { fn: infer T } ? T : never) })?.fn;
+
+      vi.useFakeTimers();
+      const summary = await summarize!("Summary input", false);
+
+      expect(summary).toBe("summary output");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("normalizes OpenAI output_text and reasoning summary blocks", async () => {
@@ -397,7 +553,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
       })),
     });
 
-    const summarize = await createLcmSummarizeFromLegacyParams({
+    const summarize = await createSummarizeFn({
       deps,
       legacyParams: {
         provider: "openai",
@@ -424,7 +580,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
         })),
       });
 
-      const summarize = await createLcmSummarizeFromLegacyParams({
+      const summarize = await createSummarizeFn({
         deps,
         legacyParams: {
           provider: "openai",
@@ -450,6 +606,92 @@ describe("createLcmSummarizeFromLegacyParams", () => {
   // --- Empty-summary hardening: focused tests ---
 
   describe("empty-summary retry and diagnostics", () => {
+    it("skips retry and fallback when the provider returns an auth error envelope", async () => {
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const deps = makeDeps({
+          resolveModel: vi.fn(() => ({
+            provider: "openai-codex",
+            model: "gpt-5.4",
+          })),
+          complete: vi.fn(async () => ({
+            content: [],
+            error: {
+              kind: "provider_auth",
+              statusCode: 401,
+              message: "Missing required scope: model.request",
+            },
+          })),
+        });
+
+        const result = await createLcmSummarizeFromLegacyParams({
+          deps,
+          legacyParams: { provider: "openai-codex", model: "gpt-5.4" },
+        });
+
+        const summary = await result!.fn("A".repeat(8_000), false);
+
+        expect(summary).toBe("");
+        expect(vi.mocked(deps.complete)).toHaveBeenCalledTimes(1);
+
+        const warningText = consoleWarn.mock.calls.flatMap((call) => call.map(String)).join(" ");
+        expect(warningText).toContain("provider auth error (401 / missing model.request scope)");
+        expect(warningText).toContain("Check that the configured summaryProvider has valid API credentials.");
+        expect(warningText).toContain("Current: openai-codex/gpt-5.4");
+
+        const errorText = consoleError.mock.calls.flatMap((call) => call.map(String)).join(" ");
+        expect(errorText).not.toContain("retrying with conservative settings");
+        expect(errorText).not.toContain("falling back to truncation");
+      } finally {
+        consoleWarn.mockRestore();
+        consoleError.mockRestore();
+      }
+    });
+
+    it("skips retry and fallback when the completion call throws an auth error", async () => {
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const deps = makeDeps({
+          resolveModel: vi.fn(() => ({
+            provider: "openai-codex",
+            model: "gpt-5.4",
+          })),
+          complete: vi.fn(async () => {
+            throw {
+              statusCode: 401,
+              error: {
+                code: "insufficient_scope",
+                message: "Missing required scope: model.request",
+              },
+            };
+          }),
+        });
+
+        const result = await createLcmSummarizeFromLegacyParams({
+          deps,
+          legacyParams: { provider: "openai-codex", model: "gpt-5.4" },
+        });
+
+        const summary = await result!.fn("B".repeat(8_000), false);
+
+        expect(summary).toBe("");
+        expect(vi.mocked(deps.complete)).toHaveBeenCalledTimes(1);
+
+        const warningText = consoleWarn.mock.calls.flatMap((call) => call.map(String)).join(" ");
+        expect(warningText).toContain("provider auth error (401 / missing model.request scope)");
+        expect(warningText).toContain("Current: openai-codex/gpt-5.4");
+
+        const errorText = consoleError.mock.calls.flatMap((call) => call.map(String)).join(" ");
+        expect(errorText).not.toContain("summarizer call failed");
+        expect(errorText).not.toContain("retrying with conservative settings");
+      } finally {
+        consoleWarn.mockRestore();
+        consoleError.mockRestore();
+      }
+    });
+
     it("retries with conservative settings when first attempt returns empty content array", async () => {
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
@@ -470,7 +712,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           }),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
         });
@@ -512,7 +754,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "openai-codex" },
         });
@@ -538,7 +780,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
     });
 
     it("falls back gracefully when retry throws an exception", async () => {
-      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
         let callCount = 0;
         const deps = makeDeps({
@@ -555,7 +797,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           }),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
         });
@@ -566,13 +808,13 @@ describe("createLcmSummarizeFromLegacyParams", () => {
         // Retry threw → deterministic fallback.
         expect(summary).toContain("[LCM fallback summary; truncated for context management]");
 
-        const diagnostics = consoleError.mock.calls
+        const diagnostics = consoleWarn.mock.calls
           .flatMap((c) => c.map(String))
           .join(" ");
         expect(diagnostics).toContain("retry failed");
         expect(diagnostics).toContain("rate limit exceeded");
       } finally {
-        consoleError.mockRestore();
+        consoleWarn.mockRestore();
       }
     });
 
@@ -610,7 +852,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
         });
@@ -658,7 +900,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
         });
@@ -682,7 +924,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
         // Default makeDeps uses anthropic + returns valid text — no retry expected.
       });
 
-      const summarize = await createLcmSummarizeFromLegacyParams({
+      const summarize = await createSummarizeFn({
         deps,
         legacyParams: { provider: "anthropic", model: "claude-opus-4-5" },
       });
@@ -714,7 +956,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
         });
@@ -761,7 +1003,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "openai-codex" },
         });
@@ -805,7 +1047,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
         });
@@ -843,7 +1085,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
           })),
         });
 
-        const summarize = await createLcmSummarizeFromLegacyParams({
+        const summarize = await createSummarizeFn({
           deps,
           legacyParams: { provider: "openai", model: "openai-codex" },
         });
@@ -895,7 +1137,7 @@ describe("createLcmSummarizeFromLegacyParams", () => {
         })),
       });
 
-      const summarize = await createLcmSummarizeFromLegacyParams({
+      const summarize = await createSummarizeFn({
         deps,
         legacyParams: { provider: "openai", model: "gpt-5.3-codex" },
       });

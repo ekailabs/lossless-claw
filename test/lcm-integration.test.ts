@@ -24,10 +24,11 @@ function createMockConversationStore() {
     withTransaction: vi.fn(async <T>(operation: () => Promise<T> | T): Promise<T> => {
       return await operation();
     }),
-    createConversation: vi.fn(async (input: { sessionId: string; title?: string }) => {
+    createConversation: vi.fn(async (input: { sessionId: string; title?: string; sessionKey?: string }) => {
       const conv = {
         conversationId: nextConvId++,
         sessionId: input.sessionId,
+        sessionKey: input.sessionKey,
         title: input.title ?? null,
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -41,21 +42,37 @@ function createMockConversationStore() {
     getConversationBySessionId: vi.fn(
       async (sid: string) => conversations.find((c) => c.sessionId === sid) ?? null,
     ),
-    getOrCreateConversation: vi.fn(async (sid: string, title?: string) => {
-      const existing = conversations.find((c) => c.sessionId === sid);
-      if (existing) {
-        return existing;
-      }
-      const conv = {
-        conversationId: nextConvId++,
-        sessionId: sid,
-        title: title ?? null,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-      conversations.push(conv);
-      return conv;
-    }),
+    getOrCreateConversation: vi.fn(
+      async (sid: string, titleOrOpts?: string | { title?: string; sessionKey?: string }) => {
+        const opts = typeof titleOrOpts === "string" ? { title: titleOrOpts } : titleOrOpts ?? {};
+        if (opts.sessionKey) {
+          const byKey = conversations.find((c) => c.sessionKey === opts.sessionKey);
+          if (byKey) {
+            if (byKey.sessionId !== sid) {
+              byKey.sessionId = sid;
+            }
+            return byKey;
+          }
+        }
+        const existing = conversations.find((c) => c.sessionId === sid);
+        if (existing) {
+          if (opts.sessionKey && !existing.sessionKey) {
+            existing.sessionKey = opts.sessionKey;
+          }
+          return existing;
+        }
+        const conv = {
+          conversationId: nextConvId++,
+          sessionId: sid,
+          sessionKey: opts.sessionKey,
+          title: opts.title ?? null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        conversations.push(conv);
+        return conv;
+      },
+    ),
     createMessage: vi.fn(
       async (input: {
         conversationId: number;
@@ -718,7 +735,7 @@ describe("LCM integration: ingest -> assemble", () => {
     // So we should see items from index 5..9 (fresh tail) + maybe index 5 from evictable
     const result = await assembler.assemble({
       conversationId: CONV_ID,
-      tokenBudget: 500,
+      tokenBudget: 150,
       freshTailCount: 4,
     });
 
@@ -1366,7 +1383,7 @@ describe("LCM integration: compaction", () => {
     const summarize = vi.fn(async () => "Depth two merged summary");
     const result = await depthAwareEngine.compact({
       conversationId: CONV_ID,
-      tokenBudget: 500,
+      tokenBudget: 200,
       summarize,
       force: true,
     });
@@ -1427,7 +1444,7 @@ describe("LCM integration: compaction", () => {
     const summarize = vi.fn(async () => "Depth-aware merged summary");
     const result = await depthAwareEngine.compact({
       conversationId: CONV_ID,
-      tokenBudget: 500,
+      tokenBudget: 200,
       summarize,
       force: true,
     });
@@ -1490,7 +1507,7 @@ describe("LCM integration: compaction", () => {
     const summarize = vi.fn(async () => "Depth-aware summary output");
     const result = await depthAwareEngine.compact({
       conversationId: CONV_ID,
-      tokenBudget: 500,
+      tokenBudget: 140,
       summarize,
       force: true,
     });
@@ -1678,7 +1695,7 @@ describe("LCM integration: compaction", () => {
     const summarize = vi.fn(async () => "Fanout relaxed summary");
     const normalResult = await depthAwareEngine.compact({
       conversationId: CONV_ID,
-      tokenBudget: 500,
+      tokenBudget: 140,
       summarize,
       force: true,
     });
@@ -1830,6 +1847,30 @@ describe("LCM integration: compaction", () => {
     expect(result.level).toBe("fallback");
 
     // The created summary should contain the truncation marker
+    const leafSummary = sumStore._summaries.find((s) => s.kind === "leaf");
+    expect(leafSummary).toBeDefined();
+    expect(leafSummary!.content).toContain("[Truncated from");
+    expect(leafSummary!.content).toContain("tokens]");
+  });
+
+  it("compaction still creates a deterministic fallback summary when the summarizer returns empty content", async () => {
+    await ingestMessages(convStore, sumStore, 8, {
+      contentFn: (i) => `Content ${i}: ${"c".repeat(200)}`,
+      tokenCountFn: (_i, content) => estimateTokens(content),
+    });
+
+    const summarize = vi.fn(async () => "");
+
+    const result = await compactionEngine.compact({
+      conversationId: CONV_ID,
+      tokenBudget: 10_000,
+      summarize,
+      force: true,
+    });
+
+    expect(result.actionTaken).toBe(true);
+    expect(result.level).toBe("fallback");
+
     const leafSummary = sumStore._summaries.find((s) => s.kind === "leaf");
     expect(leafSummary).toBeDefined();
     expect(leafSummary!.content).toContain("[Truncated from");
@@ -2208,17 +2249,8 @@ describe("LCM integration: retrieval", () => {
     expect(result.messages[0]?.createdAt.toISOString()).toBe(t2.toISOString());
   });
 
-  it("expand returns children of a condensed parent summary", async () => {
-    // Create a condensed parent summary
-    await sumStore.insertSummary({
-      summaryId: "sum_parent",
-      conversationId: CONV_ID,
-      kind: "condensed",
-      content: "High-level condensed summary.",
-      tokenCount: 10,
-    });
-
-    // Create child leaf summaries that point to the parent
+  it("expand returns source summaries of a condensed summary", async () => {
+    // Create source leaf summaries that will be compacted into sum_parent
     await sumStore.insertSummary({
       summaryId: "sum_child_1",
       conversationId: CONV_ID,
@@ -2234,9 +2266,16 @@ describe("LCM integration: retrieval", () => {
       tokenCount: 15,
     });
 
-    // Link children to parent: each child has sum_parent as its parent
-    await sumStore.linkSummaryToParents("sum_child_1", ["sum_parent"]);
-    await sumStore.linkSummaryToParents("sum_child_2", ["sum_parent"]);
+    await sumStore.insertSummary({
+      summaryId: "sum_parent",
+      conversationId: CONV_ID,
+      kind: "condensed",
+      content: "High-level condensed summary.",
+      tokenCount: 10,
+    });
+
+    // Condensed summaries link to the source summaries they were built from.
+    await sumStore.linkSummaryToParents("sum_parent", ["sum_child_1", "sum_child_2"]);
 
     const result = await retrieval.expand({
       summaryId: "sum_parent",
@@ -2251,16 +2290,7 @@ describe("LCM integration: retrieval", () => {
   });
 
   it("expand respects tokenCap", async () => {
-    // Create parent
-    await sumStore.insertSummary({
-      summaryId: "sum_big_parent",
-      conversationId: CONV_ID,
-      kind: "condensed",
-      content: "Parent summary.",
-      tokenCount: 5,
-    });
-
-    // Create children with large token counts
+    // Create source summaries with large token counts
     await sumStore.insertSummary({
       summaryId: "sum_big_child_1",
       conversationId: CONV_ID,
@@ -2283,9 +2313,19 @@ describe("LCM integration: retrieval", () => {
       tokenCount: 100,
     });
 
-    await sumStore.linkSummaryToParents("sum_big_child_1", ["sum_big_parent"]);
-    await sumStore.linkSummaryToParents("sum_big_child_2", ["sum_big_parent"]);
-    await sumStore.linkSummaryToParents("sum_big_child_3", ["sum_big_parent"]);
+    await sumStore.insertSummary({
+      summaryId: "sum_big_parent",
+      conversationId: CONV_ID,
+      kind: "condensed",
+      content: "Parent summary.",
+      tokenCount: 5,
+    });
+
+    await sumStore.linkSummaryToParents("sum_big_parent", [
+      "sum_big_child_1",
+      "sum_big_child_2",
+      "sum_big_child_3",
+    ]);
 
     // Expand with a cap of 150 tokens — should fit child 1 (100) but not child 2
     const result = await retrieval.expand({
@@ -2332,12 +2372,12 @@ describe("LCM integration: retrieval", () => {
   });
 
   it("expand recurses through multiple depth levels", async () => {
-    // Build a 3-level hierarchy: grandparent -> parent -> leaf children
+    // Build a 3-level lineage chain: grandparent -> mid_parent -> deep_leaf
     await sumStore.insertSummary({
-      summaryId: "sum_grandparent",
+      summaryId: "sum_deep_leaf",
       conversationId: CONV_ID,
-      kind: "condensed",
-      content: "Grandparent condensed.",
+      kind: "leaf",
+      content: "Deep leaf summary.",
       tokenCount: 10,
     });
 
@@ -2348,18 +2388,16 @@ describe("LCM integration: retrieval", () => {
       content: "Mid-level condensed parent.",
       tokenCount: 10,
     });
-    // mid_parent is a child of grandparent
-    await sumStore.linkSummaryToParents("sum_mid_parent", ["sum_grandparent"]);
+    await sumStore.linkSummaryToParents("sum_mid_parent", ["sum_deep_leaf"]);
 
     await sumStore.insertSummary({
-      summaryId: "sum_deep_leaf",
+      summaryId: "sum_grandparent",
       conversationId: CONV_ID,
-      kind: "leaf",
-      content: "Deep leaf summary.",
+      kind: "condensed",
+      content: "Grandparent condensed.",
       tokenCount: 10,
     });
-    // deep_leaf is a child of mid_parent
-    await sumStore.linkSummaryToParents("sum_deep_leaf", ["sum_mid_parent"]);
+    await sumStore.linkSummaryToParents("sum_grandparent", ["sum_mid_parent"]);
 
     // Expand grandparent with depth=2 to reach deep_leaf
     const result = await retrieval.expand({
@@ -2603,5 +2641,160 @@ describe("LCM integration: full round-trip", () => {
 
     // The original message and/or the summary should match
     expect(grepResult.totalMatches).toBeGreaterThanOrEqual(1);
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Test Suite: Media Message Annotation
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("LCM integration: media message annotation in compaction", () => {
+  let convStore: ReturnType<typeof createMockConversationStore>;
+  let sumStore: ReturnType<typeof createMockSummaryStore>;
+  let compactionEngine: CompactionEngine;
+
+  beforeEach(() => {
+    convStore = createMockConversationStore();
+    sumStore = createMockSummaryStore();
+    wireStores(convStore, sumStore);
+    compactionEngine = new CompactionEngine(
+      convStore,
+      sumStore,
+      defaultCompactionConfig,
+    );
+  });
+
+  it("annotates media-only messages with [Media attachment] instead of raw file path", async () => {
+    // Ingest messages; one is media-only (just a file path)
+    const msgs = await ingestMessages(convStore, sumStore, 8, {
+      contentFn: (i) =>
+        i === 3 ? "MEDIA:/tmp/uploads/photo_2026.png" : `Discussion point ${i}: ${"x".repeat(200)}`,
+      tokenCountFn: (_i, content) => estimateTokens(content),
+    });
+
+    // Add a "file" part to the media-only message
+    await convStore.createMessageParts(msgs[3].messageId, [
+      {
+        sessionId: "test-session",
+        partType: "file",
+        ordinal: 0,
+        textContent: null,
+        metadata: JSON.stringify({ filename: "photo_2026.png" }),
+      },
+    ]);
+
+    let summarizedText = "";
+    const summarize = vi.fn(async (text: string) => {
+      summarizedText = text;
+      return `Summary: ${text.substring(0, 100)}`;
+    });
+
+    await compactionEngine.compact({
+      conversationId: CONV_ID,
+      tokenBudget: 10_000,
+      summarize,
+      force: true,
+    });
+
+    // The summarizer should have received "[Media attachment]" not the raw MEDIA:/ path
+    expect(summarizedText).toContain("[Media attachment]");
+    expect(summarizedText).not.toContain("MEDIA:/tmp/uploads/photo_2026.png");
+  });
+
+  it("annotates media-mostly messages with text + [with media attachment]", async () => {
+    const msgs = await ingestMessages(convStore, sumStore, 8, {
+      contentFn: (i) =>
+        i === 2 ? "Look at this chart, really interesting pattern here" : `Analysis ${i}: ${"y".repeat(200)}`,
+      tokenCountFn: (_i, content) => estimateTokens(content),
+    });
+
+    // Add a "file" part to the media-mostly message
+    await convStore.createMessageParts(msgs[2].messageId, [
+      {
+        sessionId: "test-session",
+        partType: "file",
+        ordinal: 0,
+        textContent: null,
+        metadata: JSON.stringify({ filename: "chart.png" }),
+      },
+    ]);
+
+    let summarizedText = "";
+    const summarize = vi.fn(async (text: string) => {
+      summarizedText = text;
+      return `Summary: ${text.substring(0, 100)}`;
+    });
+
+    await compactionEngine.compact({
+      conversationId: CONV_ID,
+      tokenBudget: 10_000,
+      summarize,
+      force: true,
+    });
+
+    // The summarizer should see the text with annotation, not just raw content
+    expect(summarizedText).toContain("Look at this chart, really interesting pattern here");
+    expect(summarizedText).toContain("[with media attachment]");
+  });
+
+  it("preserves short captions when a message also has a media attachment", async () => {
+    const msgs = await ingestMessages(convStore, sumStore, 8, {
+      contentFn: (i) =>
+        i === 2 ? "Look at this!" : `Analysis ${i}: ${"y".repeat(200)}`,
+      tokenCountFn: (_i, content) => estimateTokens(content),
+    });
+
+    await convStore.createMessageParts(msgs[2].messageId, [
+      {
+        sessionId: "test-session",
+        partType: "file",
+        ordinal: 0,
+        textContent: null,
+        metadata: JSON.stringify({ filename: "chart.png" }),
+      },
+    ]);
+
+    let summarizedText = "";
+    const summarize = vi.fn(async (text: string) => {
+      summarizedText = text;
+      return `Summary: ${text.substring(0, 100)}`;
+    });
+
+    await compactionEngine.compact({
+      conversationId: CONV_ID,
+      tokenBudget: 10_000,
+      summarize,
+      force: true,
+    });
+
+    expect(summarizedText).toContain("Look at this! [with media attachment]");
+    expect(summarizedText).not.toContain("[Media attachment]");
+  });
+
+  it("leaves text-only messages unchanged even with many tokens", async () => {
+    const msgs = await ingestMessages(convStore, sumStore, 8, {
+      contentFn: (i) => `Pure text message ${i}: ${"z".repeat(200)}`,
+      tokenCountFn: (_i, content) => estimateTokens(content),
+    });
+
+    // No file parts added — all text-only
+
+    let summarizedText = "";
+    const summarize = vi.fn(async (text: string) => {
+      summarizedText = text;
+      return `Summary: ${text.substring(0, 100)}`;
+    });
+
+    await compactionEngine.compact({
+      conversationId: CONV_ID,
+      tokenBudget: 10_000,
+      summarize,
+      force: true,
+    });
+
+    // No media annotations should appear
+    expect(summarizedText).not.toContain("[Media attachment]");
+    expect(summarizedText).not.toContain("[with media attachment]");
+    expect(summarizedText).toContain("Pure text message");
   });
 });

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import lcmPlugin from "../index.js";
 import { closeLcmConnection } from "../src/db/connection.js";
+import { resetStartupBannerLogsForTests } from "../src/startup-banner-log.js";
 
 type RegisteredEngineFactory = (() => unknown) | undefined;
 
@@ -104,6 +105,7 @@ describe("lcm plugin registration", () => {
       closeLcmConnection(dbPath);
     }
     dbPaths.clear();
+    resetStartupBannerLogsForTests();
     vi.unstubAllEnvs();
     for (const dir of tempDirs) {
       rmSync(dir, { recursive: true, force: true });
@@ -121,6 +123,9 @@ describe("lcm plugin registration", () => {
       incrementalMaxDepth: -1,
       freshTailCount: 7,
       dbPath,
+      ignoreSessionPatterns: ["agent:*:cron:**", "agent:main:subagent:**"],
+      statelessSessionPatterns: ["agent:*:subagent:**"],
+      skipStatelessSessions: true,
       largeFileThresholdTokens: 12345,
     });
 
@@ -136,10 +141,22 @@ describe("lcm plugin registration", () => {
       incrementalMaxDepth: -1,
       freshTailCount: 7,
       databasePath: dbPath,
+      ignoreSessionPatterns: ["agent:*:cron:**", "agent:main:subagent:**"],
+      statelessSessionPatterns: ["agent:*:subagent:**"],
+      skipStatelessSessions: true,
       largeFileTokenThreshold: 12345,
     });
     expect(infoLog).toHaveBeenCalledWith(
       `[lcm] Plugin loaded (enabled=true, db=${dbPath}, threshold=0.33)`,
+    );
+    expect(infoLog).toHaveBeenCalledWith(
+      "[lcm] Ignoring sessions matching 2 pattern(s): agent:*:cron:**, agent:main:subagent:**",
+    );
+    expect(infoLog).toHaveBeenCalledWith(
+      "[lcm] Stateless session patterns: 1 pattern(s): agent:*:subagent:**",
+    );
+    expect(infoLog).toHaveBeenCalledWith(
+      "[lcm] Compaction summarization model: (unconfigured)",
     );
   });
 
@@ -184,6 +201,203 @@ describe("lcm plugin registration", () => {
     });
   });
 
+  it("uses plugin config model override when summaryModel is set", () => {
+    const { api, getFactory } = buildApi({
+      enabled: true,
+      summaryModel: "gpt-5.4",
+      summaryProvider: "openai-resp",
+    });
+    api.config = defaultModelConfig("anthropic/claude-sonnet-4-6") as OpenClawPluginApi["config"];
+
+    lcmPlugin.register(api);
+
+    const factory = getFactory();
+    expect(factory).toBeTypeOf("function");
+
+    const engine = factory!() as { deps?: { resolveModel: (modelRef?: string, providerHint?: string) => unknown } };
+    const resolved = engine.deps?.resolveModel(undefined, undefined) as
+      | { provider: string; model: string }
+      | undefined;
+
+    expect(resolved).toEqual({
+      provider: "openai-resp",
+      model: "gpt-5.4",
+    });
+  });
+
+  it("forwards explicit provider and model fields to runtime subagent runs", async () => {
+    const dbPath = join(tmpdir(), `lossless-claw-${Date.now()}-${Math.random().toString(16)}.db`);
+    dbPaths.add(dbPath);
+
+    const { api, getFactory } = buildApi({
+      enabled: true,
+      dbPath,
+    });
+
+    lcmPlugin.register(api);
+
+    const factory = getFactory();
+    expect(factory).toBeTypeOf("function");
+
+    const engine = factory!() as {
+      deps?: {
+        callGateway: (params: {
+          method: string;
+          params?: Record<string, unknown>;
+        }) => Promise<unknown>;
+      };
+      config: { databasePath: string };
+    };
+    const run = api.runtime.subagent.run as ReturnType<typeof vi.fn>;
+
+    await engine.deps?.callGateway({
+      method: "agent",
+      params: {
+        sessionKey: "agent:main:subagent:test",
+        message: "Test delegated run",
+        provider: "openrouter",
+        model: "anthropic/claude-haiku-4-5",
+        deliver: false,
+        idempotencyKey: "idem-1",
+      },
+    });
+
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({
+      sessionKey: "agent:main:subagent:test",
+      message: "Test delegated run",
+      provider: "openrouter",
+      model: "anthropic/claude-haiku-4-5",
+      deliver: false,
+      idempotencyKey: "idem-1",
+    }));
+  });
+
+  it("prefers env summary overrides over plugin config model overrides", () => {
+    vi.stubEnv("LCM_SUMMARY_PROVIDER", "anthropic");
+    vi.stubEnv("LCM_SUMMARY_MODEL", "claude-3-5-haiku");
+    const { api, getFactory } = buildApi({
+      enabled: true,
+      summaryModel: "gpt-5.4",
+      summaryProvider: "openai-resp",
+    });
+    api.config = defaultModelConfig("anthropic/claude-sonnet-4-6") as OpenClawPluginApi["config"];
+
+    lcmPlugin.register(api);
+
+    const factory = getFactory();
+    expect(factory).toBeTypeOf("function");
+
+    const engine = factory!() as { deps?: { resolveModel: (modelRef?: string, providerHint?: string) => unknown } };
+    const resolved = engine.deps?.resolveModel(undefined, undefined) as
+      | { provider: string; model: string }
+      | undefined;
+
+    expect(resolved).toEqual({
+      provider: "anthropic",
+      model: "claude-3-5-haiku",
+    });
+  });
+  it("uses plugin config model with provider/model format", () => {
+    const { api, getFactory } = buildApi({
+      enabled: true,
+      summaryModel: "openai-resp/gpt-5.4",
+    });
+    api.config = defaultModelConfig("anthropic/claude-sonnet-4-6") as OpenClawPluginApi["config"];
+
+    lcmPlugin.register(api);
+
+    const factory = getFactory();
+    expect(factory).toBeTypeOf("function");
+
+    const engine = factory!() as { deps?: { resolveModel: (modelRef?: string, providerHint?: string) => unknown } };
+    const resolved = engine.deps?.resolveModel(undefined, undefined) as
+      | { provider: string; model: string }
+      | undefined;
+
+    expect(resolved).toEqual({
+      provider: "openai-resp",
+      model: "gpt-5.4",
+    });
+  });
+
+  it("keeps explicit provider hints ahead of plugin summaryProvider", () => {
+    const { api, getFactory } = buildApi({
+      enabled: true,
+      summaryModel: "gpt-5.4",
+      summaryProvider: "openai-resp",
+    });
+    api.config = defaultModelConfig("anthropic/claude-sonnet-4-6") as OpenClawPluginApi["config"];
+
+    lcmPlugin.register(api);
+
+    const factory = getFactory();
+    expect(factory).toBeTypeOf("function");
+
+    const engine = factory!() as { deps?: { resolveModel: (modelRef?: string, providerHint?: string) => unknown } };
+    const resolved = engine.deps?.resolveModel("claude-sonnet-4-6", "anthropic") as
+      | { provider: string; model: string }
+      | undefined;
+
+    expect(resolved).toEqual({
+      provider: "anthropic",
+      model: "gpt-5.4",
+    });
+  });
+
+  it("logs compaction summarization overrides at startup", () => {
+    const { api, infoLog } = buildApi({
+      enabled: true,
+      summaryModel: "gpt-5.4",
+      summaryProvider: "openai-resp",
+    });
+    api.config = defaultModelConfig("anthropic/claude-sonnet-4-6") as OpenClawPluginApi["config"];
+
+    lcmPlugin.register(api);
+
+    expect(infoLog).toHaveBeenCalledWith(
+      "[lcm] Compaction summarization model: openai-resp/gpt-5.4 (override)",
+    );
+  });
+
+  it("dedupes startup banner logs across repeated registration and engine construction", () => {
+    const dbPath = join(tmpdir(), `lossless-claw-${Date.now()}-${Math.random().toString(16)}.db`);
+    dbPaths.add(dbPath);
+
+    const pluginConfig = {
+      enabled: true,
+      contextThreshold: 0.33,
+      dbPath,
+      ignoreSessionPatterns: ["agent:*:cron:**", "agent:main:subagent:**"],
+      statelessSessionPatterns: ["agent:*:subagent:**"],
+      skipStatelessSessions: true,
+    };
+    const first = buildApi(pluginConfig);
+    const second = buildApi(pluginConfig);
+
+    lcmPlugin.register(first.api);
+    lcmPlugin.register(second.api);
+
+    const firstFactory = first.getFactory();
+    const secondFactory = second.getFactory();
+
+    expect(firstFactory).toBeTypeOf("function");
+    expect(secondFactory).toBeTypeOf("function");
+
+    firstFactory!();
+    secondFactory!();
+
+    const firstMessages = first.infoLog.mock.calls.map(([message]) => message);
+    const secondMessages = second.infoLog.mock.calls.map(([message]) => message);
+
+    expect(firstMessages).toHaveLength(4);
+    expect([...firstMessages].sort()).toEqual([
+      `[lcm] Plugin loaded (enabled=true, db=${dbPath}, threshold=0.33)`,
+      "[lcm] Compaction summarization model: (unconfigured)",
+      "[lcm] Ignoring sessions matching 2 pattern(s): agent:*:cron:**, agent:main:subagent:**",
+      "[lcm] Stateless session patterns: 1 pattern(s): agent:*:subagent:**",
+    ].sort());
+    expect(secondMessages).toEqual([]);
+  });
   it("registers without runtime.modelAuth on older OpenClaw runtimes", () => {
     const { api, getFactory, warnLog } = buildApi(
       {
